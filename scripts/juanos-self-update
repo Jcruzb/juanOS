@@ -332,18 +332,32 @@ function commandOutput(executable, args) {
   });
 }
 
+// root ejecuta git sobre un checkout de `webterminal`: git lo rechaza como
+// "dubious ownership" salvo que se marque como seguro ese path exacto (nunca `*`).
+export function readHeadCommit(projectRoot, spawnImpl = spawn) {
+  return new Promise((resolve, reject) => {
+    const child = spawnImpl("git", ["-c", `safe.directory=${projectRoot}`, "rev-parse", "HEAD"], {
+      cwd: projectRoot, shell: false
+    });
+    let output = "";
+    let errors = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr?.on("data", (chunk) => { errors += chunk; });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) return resolve(output.trim());
+      const detail = errors.trim().slice(0, 300);
+      reject(new Error(detail ? `No se pudo leer el commit: ${detail}` : "No se pudo leer el commit"));
+    });
+  });
+}
+
 async function update(value, deploymentId) {
   const projectRoot = fs.realpathSync(value.projectRoot);
   const installRoot = fs.realpathSync(value.installRoot);
   const releaseRoot = path.join(installRoot, "releases");
   fs.mkdirSync(releaseRoot, { recursive: true, mode: 0o755 });
-  const commitResult = await new Promise((resolve, reject) => {
-    const child = spawn("git", ["rev-parse", "HEAD"], { cwd: projectRoot, shell: false });
-    let output = "";
-    child.stdout.on("data", (chunk) => { output += chunk; });
-    child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve(output.trim()) : reject(new Error("No se pudo leer el commit")));
-  });
+  const commitResult = await readHeadCommit(projectRoot);
   if (!/^[a-f0-9]{40}$/.test(commitResult)) fail("Commit JuanOS inválido");
   const release = path.join(releaseRoot, commitResult);
   fs.mkdirSync(release, { recursive: true, mode: 0o755 });

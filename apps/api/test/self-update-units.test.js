@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { EventEmitter } from "node:events";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -24,7 +25,7 @@ async function loadModule() {
   return import(pathToFileURL(copy).href);
 }
 
-const { installReleaseUnits } = await loadModule();
+const { installReleaseUnits, readHeadCommit } = await loadModule();
 const owner = { uid: process.getuid(), gid: process.getgid() };
 
 const DEPLOYMENT = "abcdef12-3456-4789-8abc-def012345678";
@@ -239,4 +240,39 @@ test("CLI: invocado con una ruta que no coincide con el módulo sale con error",
   const result = spawnSync(process.execPath, [wrapper, "update"], { encoding: "utf8" });
   assert.equal(result.status, 2);
   assert.match(result.stderr, /no coincide con el módulo cargado/);
+});
+
+function fakeGit({ code = 0, out = "", err = "" }) {
+  const calls = [];
+  const spawnImpl = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    setImmediate(() => {
+      if (out) child.stdout.emit("data", out);
+      if (err) child.stderr.emit("data", err);
+      child.emit("close", code);
+    });
+    return child;
+  };
+  return { calls, spawnImpl };
+}
+
+test("readHeadCommit: git recibe -c safe.directory=<path exacto>", async () => {
+  const sha = "a".repeat(40);
+  const { calls, spawnImpl } = fakeGit({ out: `${sha}\n` });
+  assert.equal(await readHeadCommit("/srv/x/proj", spawnImpl), sha);
+  assert.deepEqual(calls[0].args, ["-c", "safe.directory=/srv/x/proj", "rev-parse", "HEAD"]);
+  assert.equal(calls[0].opts.cwd, "/srv/x/proj");
+  assert.ok(!calls[0].args.some((a) => a.includes("*")));
+});
+
+test("readHeadCommit: el error incluye stderr de git recortado a 300 caracteres", async () => {
+  const { spawnImpl } = fakeGit({ code: 128, err: `fatal: ${"x".repeat(500)}\n` });
+  await assert.rejects(readHeadCommit("/p", spawnImpl), (e) => {
+    assert.match(e.message, /^No se pudo leer el commit: fatal: x+$/);
+    assert.equal(e.message.length, "No se pudo leer el commit: ".length + 300);
+    return true;
+  });
 });
