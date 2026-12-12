@@ -18,6 +18,8 @@ aplicaciones en su VPS (`juanos.juancarloscruz.tech`). Producción ejecuta la ra
   y el registro de la reparación de noviembre de 2026.
 - Alta rápida: `apps/api/src/repository-inspection.js` (análisis del repositorio sin ejecutar nada) y
   `apps/web/src/QuickSetup.jsx` / `quickSetup.js` (pantalla única con recomendaciones).
+- Terminal web: botón «Pegar» y hoja de pegado para móvil (`TerminalView` en `App.jsx`, saneado en
+  `apps/web/src/terminalPaste.js`; ver `docs/mobile-ux.md`).
 
 ## Forma de trabajar
 

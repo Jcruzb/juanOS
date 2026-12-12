@@ -10,12 +10,13 @@ import {
   Code2, FileCode2, FilePlus2, FolderGit2, FolderPlus, GitBranch, GitCommitHorizontal,
   Import, LogOut, Pencil, Plus, RefreshCw, Rocket, Search, Server,
   Settings, ShieldCheck, TerminalSquare, Trash2, UploadCloud, Wifi, AlertTriangle, Eye, EyeOff,
-  Bell, LockKeyhole, HardDrive, Pause, Play, Copy, ArrowLeft, X, Layers3
+  Bell, LockKeyhole, HardDrive, Pause, Play, Copy, ArrowLeft, X, Layers3, ClipboardPaste, WifiOff
 } from "lucide-react";
 import { api, onUnauthorized, setCsrfToken } from "./api.js";
 import {
   pathForProject, pathForSection, pathForSubtab, routeFromPath
 } from "./navigation.js";
+import { buildPasteInput, countPasteLines, normalizePasteText, pasteLinesLabel, toTerminalInput } from "./terminalPaste.js";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -233,6 +234,85 @@ const mobileKeys = [
   ["/", "/"], ["-", "-"], ["_", "_"], ["|", "|"], ["~", "~"]
 ];
 
+function readPasteViewport() {
+  const viewport = typeof window !== "undefined" ? window.visualViewport : null;
+  if (!viewport) return null;
+  return { height: viewport.height, bottom: Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop) };
+}
+
+export function TerminalPasteSheet({ initialText = "", connected = true, onSend, onCancel }) {
+  const [text, setText] = useState(initialText);
+  const [pressEnter, setPressEnter] = useState(false);
+  const [viewport, setViewport] = useState(readPasteViewport);
+  const sheetRef = useRef(null);
+  useEffect(() => {
+    // Con texto ya cargado no se abre el teclado: el foco va a la hoja para que Escape y VoiceOver funcionen.
+    if (initialText) sheetRef.current?.focus();
+  }, [initialText]);
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onCancel]);
+  useEffect(() => {
+    const visual = window.visualViewport;
+    if (!visual) return undefined;
+    const update = () => setViewport(readPasteViewport());
+    visual.addEventListener("resize", update);
+    visual.addEventListener("scroll", update);
+    return () => {
+      visual.removeEventListener("resize", update);
+      visual.removeEventListener("scroll", update);
+    };
+  }, []);
+  const lines = countPasteLines(text);
+  const sheetStyle = viewport ? { "--paste-kb": `${viewport.bottom}px`, "--paste-vh": `${viewport.height}px` } : undefined;
+  const submit = (event) => {
+    event.preventDefault();
+    if (lines > 0 && connected) onSend(text, pressEnter);
+  };
+  return (
+    <div className="modal-backdrop paste-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && countPasteLines(text) === 0) onCancel(); }}>
+      <form ref={sheetRef} tabIndex={-1} className="paste-sheet" role="dialog" aria-modal="true" aria-labelledby="paste-sheet-title" style={sheetStyle} onSubmit={submit}>
+        <header className="paste-sheet-head">
+          <h2 id="paste-sheet-title">Pegar en la terminal</h2>
+          <button type="button" aria-label="Cerrar" onClick={onCancel}><X size={20} /></button>
+        </header>
+        <p className="paste-help">{initialText ? "Revisa el texto antes de enviarlo. Puedes editarlo aquí." : "Mantén pulsado el recuadro y elige «Pegar». Después pulsa Enviar."}</p>
+        <textarea
+          className="paste-textarea"
+          aria-label="Texto para pegar en la terminal"
+          placeholder="Pega aquí el comando"
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          autoFocus={!initialText}
+          autoCapitalize="off"
+          autoCorrect="off"
+          autoComplete="off"
+          spellCheck={false}
+          wrap="off"
+          rows={Math.min(8, Math.max(3, lines))}
+        />
+        {lines > 1 && <p className="paste-warning" role="status"><AlertTriangle size={16} /><span><strong>{pasteLinesLabel(lines)}.</strong> Revisa que todas sean correctas: pueden ejecutarse como comandos.</span></p>}
+        {!connected && <p className="paste-offline" role="alert"><WifiOff size={16} /><span>La terminal no está conectada; espera a que se reconecte.</span></p>}
+        <label className="paste-enter">
+          <input type="checkbox" checked={pressEnter} onChange={(event) => setPressEnter(event.target.checked)} />
+          <span>Pulsar Intro al final</span>
+        </label>
+        <div className="paste-actions">
+          <button type="button" className="secondary-button" onClick={onCancel}>Cancelar</button>
+          <button type="submit" className="primary-button" disabled={lines === 0 || !connected}>Enviar</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function TerminalView({ projects, initialProjectId = "" }) {
   const containerRef = useRef(null);
   const terminalRef = useRef(null);
@@ -241,6 +321,45 @@ function TerminalView({ projects, initialProjectId = "" }) {
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const projectId = selectedProjectId || initialProjectId || projects[0]?.id || "";
   const [status, setStatus] = useState("connecting");
+  const [pasteSheet, setPasteSheet] = useState(null);
+  const send = useCallback((data) => {
+    if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ type: "input", data }));
+  }, []);
+  // Único camino de pegado: sanea el texto y usa terminal.paste(), que añade ESC[200~ … ESC[201~
+  // cuando la aplicación activó el pegado entre corchetes. Intro va siempre fuera de los corchetes.
+  const deliverPaste = useCallback((raw, pressEnter = false) => {
+    const terminal = terminalRef.current;
+    const text = toTerminalInput(raw);
+    if (!text || socketRef.current?.readyState !== WebSocket.OPEN) return false;
+    if (typeof terminal?.paste === "function") terminal.paste(text);
+    else send(buildPasteInput(raw, { bracketed: Boolean(terminal?.modes?.bracketedPasteMode) }));
+    if (pressEnter) send("\r");
+    terminal?.focus();
+    return true;
+  }, [send]);
+  // Una línea se pega directamente; varias líneas, nada legible o la terminal desconectada abren
+  // la hoja para revisar: el texto nunca se pierde en silencio.
+  const requestPaste = useCallback((raw, { openWhenEmpty = false } = {}) => {
+    const lines = countPasteLines(raw);
+    if (lines === 0) {
+      if (openWhenEmpty) setPasteSheet({ id: Date.now(), text: "" });
+      return;
+    }
+    if (lines > 1 || !deliverPaste(raw)) setPasteSheet({ id: Date.now(), text: normalizePasteText(raw) });
+  }, [deliverPaste]);
+  const pasteFromClipboard = async () => {
+    let text = "";
+    try {
+      if (navigator.clipboard?.readText) text = await navigator.clipboard.readText();
+    } catch {
+      text = "";
+    }
+    requestPaste(text, { openWhenEmpty: true });
+  };
+  const closePasteSheet = () => {
+    setPasteSheet(null);
+    terminalRef.current?.focus();
+  };
   useEffect(() => {
     if (!containerRef.current || !projectId || projectId.startsWith("preview")) return undefined;
     const terminalContainer = containerRef.current;
@@ -326,12 +445,16 @@ function TerminalView({ projects, initialProjectId = "" }) {
     resize.observe(terminalContainer);
     window.visualViewport?.addEventListener("resize", fitTerminal);
     window.addEventListener("orientationchange", fitTerminal);
+    // Fase de captura: llega antes que el manejador propio de xterm (que detiene la propagación)
+    // y así todo pegado nativo (Ctrl/Cmd+V, menú contextual, «Pegar» de iOS) pasa por el saneado.
     const pasteHandler = (event) => {
-      const text = event.clipboardData?.getData("text") || "";
-      if (text.includes("\n") && !window.confirm(`Vas a pegar ${text.split("\n").length} líneas en la terminal. ¿Continuar?`)) event.preventDefault();
+      const text = event.clipboardData?.getData("text/plain") || event.clipboardData?.getData("text") || "";
+      event.preventDefault();
+      event.stopPropagation();
+      requestPaste(text);
     };
     const focusHandler = () => terminal.focus();
-    terminalContainer.addEventListener("paste", pasteHandler);
+    terminalContainer.addEventListener("paste", pasteHandler, true);
     terminalContainer.addEventListener("pointerdown", focusHandler);
     return () => {
       disposed = true;
@@ -340,28 +463,32 @@ function TerminalView({ projects, initialProjectId = "" }) {
       resize.disconnect();
       window.visualViewport?.removeEventListener("resize", fitTerminal);
       window.removeEventListener("orientationchange", fitTerminal);
-      terminalContainer.removeEventListener("paste", pasteHandler);
+      terminalContainer.removeEventListener("paste", pasteHandler, true);
       terminalContainer.removeEventListener("pointerdown", focusHandler);
       socketRef.current?.close();
       terminal.dispose();
       sessionIdRef.current = "";
     };
-  }, [projectId]);
-  const send = (data) => {
-    if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify({ type: "input", data }));
-  };
+  }, [projectId, requestPaste]);
   return (
+    <>
     <section className="terminal-screen">
       <div className="terminal-toolbar">
         <div><span className={`terminal-dot ${status}`} /><strong>Terminal</strong></div>
         <select value={projectId} onChange={(event) => setSelectedProjectId(event.target.value)}>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select>
         <button onClick={() => send("\u0003")}>Ctrl+C</button>
         <button onClick={() => terminalRef.current?.clear()}>Limpiar</button>
+        <button className="terminal-paste-toolbar" onClick={pasteFromClipboard}>Pegar</button>
       </div>
       {projectId.startsWith("preview") && <div className="terminal-empty"><TerminalSquare size={32} /><strong>Conecta la base de datos</strong><span>La terminal real se habilita al cargar un proyecto registrado.</span></div>}
       <div className="terminal-host" ref={containerRef} />
-      <div className="mobile-keys">{mobileKeys.map(([label, value]) => <button key={label} onClick={() => send(value)}>{label}</button>)}</div>
+      <div className="mobile-keys">
+        <button className="mobile-key-paste" aria-label="Pegar en la terminal" onClick={pasteFromClipboard}><ClipboardPaste size={15} aria-hidden="true" />Pegar</button>
+        {mobileKeys.map(([label, value]) => <button key={label} onClick={() => send(value)}>{label}</button>)}
+      </div>
     </section>
+    {pasteSheet && <TerminalPasteSheet key={pasteSheet.id} initialText={pasteSheet.text} connected={status === "online"} onCancel={closePasteSheet} onSend={(text, pressEnter) => { if (deliverPaste(text, pressEnter)) setPasteSheet(null); }} />}
+    </>
   );
 }
 
