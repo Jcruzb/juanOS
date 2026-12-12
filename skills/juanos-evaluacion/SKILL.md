@@ -10,7 +10,9 @@ description: Reglas de evaluación de JuanOS para evaluadores funcionales, de se
 - Completo (con dependencias): `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`,
   `node --test apps/web/tests`, `npm run build`.
 - Sin dependencias: los tests del helper solo usan módulos de Node:
-  `node --test apps/api/test/host-deployment-authorization.test.js apps/api/test/host-targets.test.js apps/api/test/compose-publication.test.js apps/api/test/nginx-exact-routes.test.js apps/api/test/self-update-units.test.js`.
+  `node --test apps/api/test/host-deployment-authorization.test.js apps/api/test/host-targets.test.js apps/api/test/compose-publication.test.js apps/api/test/nginx-exact-routes.test.js apps/api/test/self-update-units.test.js apps/api/test/repository-inspection.test.js apps/api/test/repository-identity.test.js`.
+  La web (`node --test apps/web/tests`) y `quickSetup.test.js` necesitan `zod` v4; ese test compara
+  la carga útil de la web con `buildCreationPayload` de la API para los mismos repositorios.
   Los que importan `@juanos/shared` necesitan `zod` v4; los que llegan a `auth.js` necesitan
   `argon2`, `pg` y `express`.
 - Los tests con PostgreSQL requieren `JUANOS_TEST_DATABASE_URL` con un nombre que empiece por
@@ -42,6 +44,13 @@ Distinguir riesgos nuevos de los previos y probar los exploits como root solo en
 - El plan de JuanOS (recovery + self-update) no cambia.
 - Apps existentes sin fila de autorización no reciben errores nuevos.
 - Un «no comprobable» no es un «cumple».
+
+## Alta rápida
+
+- El análisis del repositorio nunca ejecuta nada del repositorio; probar ReDoS con entradas de
+  512 KiB, descarga diferida de blobs, límites de tiempo y disco y limpieza de temporales.
+- Lo recomendado, enviado tal cual, debe producir un plan de despliegue válido aceptado por el
+  helper junto a las entradas de JuanOS y ControlAnts.
 
 ## UX/UI
 
