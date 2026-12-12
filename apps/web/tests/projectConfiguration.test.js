@@ -209,3 +209,16 @@ test("domain texts only use a valid domain", () => {
   assert.equal(isValidDomain("https://foo/"), false);
   assert.equal(isValidDomain(""), false);
 });
+test("repository URL is editable, labelled for review and only sent when it changes", () => {
+  const juanos = { ...application, isJuanOS: true, repositoryUrl: "https://github.com/owner/juanos.git", strategyConfig: { configurationReviewedAt: "2026-11-13T12:00:00.000Z" } };
+  const untouched = configurationPayload(juanos, configurationForm(juanos));
+  assert.equal(untouched.repositoryUrl, undefined);
+  const form = { ...configurationForm(juanos), repositoryUrl: "https://github.com/Jcruzb/juanos.git" };
+  assert.deepEqual(configurationErrors(juanos, form), {});
+  const review = configurationReview(juanos, form);
+  assert.equal(review.payload.repositoryUrl, "https://github.com/Jcruzb/juanos.git");
+  assert.deepEqual(review.changes.map((change) => [change.key, change.label]), [["repositoryUrl", "Repositorio Git"]]);
+  assert.equal(review.settings.find((setting) => setting.key === "repositoryUrl").label, "Repositorio Git");
+  assert.ok(configurationErrors(juanos, { ...form, repositoryUrl: "/srv/juanos" }).repositoryUrl);
+  assert.ok(configurationErrors(juanos, { ...form, repositoryUrl: "https://u:p@github.com/Jcruzb/juanos.git" }).repositoryUrl);
+});

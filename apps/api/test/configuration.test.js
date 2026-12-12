@@ -28,8 +28,18 @@ test("configuration schema retains real Django options and requires explicit con
   assert.throws(() => projectConfigurationPatchSchema.parse({ ...patch, expectedUpdatedAt: "bad" }));
 });
 
+test("configuration schema accepts a repository URL with the project validation", () => {
+  for (const url of ["https://github.com/Jcruzb/juanos.git", "git@github.com:Jcruzb/juanos.git", "ssh://git@github.com/Jcruzb/juanos"]) {
+    assert.equal(projectConfigurationPatchSchema.parse({ ...patch, repositoryUrl: url }).repositoryUrl, url);
+  }
+  assert.equal(projectConfigurationPatchSchema.parse({ confirm: true, expectedUpdatedAt: timestamp, repositoryUrl: "https://github.com/Jcruzb/juanos" }).repositoryUrl, "https://github.com/Jcruzb/juanos");
+  for (const url of ["/etc/passwd", "file:///srv/repo", "http://github.com/a/b", "", "x".repeat(501)]) {
+    assert.throws(() => projectConfigurationPatchSchema.parse({ ...patch, repositoryUrl: url }), url);
+  }
+});
+
 test("configuration schema rejects authority changes, secrets and escaping paths", () => {
-  for (const key of ["localPath", "repositoryUrl", "slug", "isJuanOS", "hostPolicy", "allowedActions"]) {
+  for (const key of ["localPath", "slug", "isJuanOS", "hostPolicy", "allowedActions"]) {
     assert.throws(() => projectConfigurationPatchSchema.parse({ ...patch, [key]: "/etc" }), key);
   }
   for (const key of ["legacy", "databasePassword", "databaseBackup", "allowedActions", "configurationReviewedAt"]) {

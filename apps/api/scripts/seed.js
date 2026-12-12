@@ -4,6 +4,7 @@ import { z } from "zod";
 import { loadConfig } from "@juanos/config";
 import { createDatabase } from "../src/db.js";
 import { assertProjectPath } from "../src/security.js";
+import { readOriginUrl, selectSeedRepositoryUrl } from "../src/seed-repository.js";
 
 const config = loadConfig();
 
@@ -41,6 +42,11 @@ await db.query(
    locked_until = NULL, updated_at = now()`,
   [seedUser.email, passwordHash, seedUser.role, seedUser.isActive]
 );
+// EXCLUDED.repository_url only replaces the stored URL when it is a real one (never empty or the
+// github.com/owner/ placeholder of infra/compose.env.example).
+const realRepositoryUrl = (table) => `CASE WHEN COALESCE(EXCLUDED.repository_url, '') <> ''
+           AND EXCLUDED.repository_url !~* 'github\\.com[/:]owner/'
+         THEN EXCLUDED.repository_url ELSE ${table}.repository_url END`;
 async function seedApplication(input) {
   await db.transaction(async (transaction) => {
     const project = await transaction.query(
@@ -50,7 +56,7 @@ async function seedApplication(input) {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
        ON CONFLICT (slug) DO UPDATE SET
          name = EXCLUDED.name,
-         repository_url = EXCLUDED.repository_url,
+         repository_url = ${realRepositoryUrl("projects")},
          default_branch = EXCLUDED.default_branch,
          application_type = EXCLUDED.application_type,
          is_juanos = EXCLUDED.is_juanos,
@@ -68,7 +74,7 @@ async function seedApplication(input) {
       `INSERT INTO repositories (application_id, provider, repository_url, default_branch)
        VALUES ($1,$2,$3,$4)
        ON CONFLICT (application_id) DO UPDATE SET
-         repository_url = EXCLUDED.repository_url,
+         repository_url = ${realRepositoryUrl("repositories")},
          default_branch = EXCLUDED.default_branch,
          updated_at = now()`,
       [applicationId, input.repositoryUrl.includes("github.com") ? "github" : "other", input.repositoryUrl, input.defaultBranch]
@@ -119,13 +125,24 @@ async function seedApplication(input) {
   });
 }
 
-if (process.env.JUANOS_PROJECT_PATH && process.env.JUANOS_REPOSITORY_URL) {
-  const juanosPath = assertProjectPath(config.PROJECTS_ROOT, process.env.JUANOS_PROJECT_PATH);
+const juanosPath = process.env.JUANOS_PROJECT_PATH
+  ? assertProjectPath(config.PROJECTS_ROOT, process.env.JUANOS_PROJECT_PATH)
+  : null;
+const juanosRepository = juanosPath
+  ? selectSeedRepositoryUrl({
+    envUrl: process.env.JUANOS_REPOSITORY_URL,
+    originUrl: await readOriginUrl(juanosPath)
+  })
+  : { url: null };
+if (juanosPath && juanosRepository.url) {
+  if (juanosRepository.source === "placeholder") {
+    console.warn("JUANOS_REPOSITORY_URL es el ejemplo github.com/owner/ y no se pudo leer el origin; no se sobrescribe el repositorio guardado.");
+  }
   await seedApplication({
     name: "JuanOS",
     slug: "juanos",
     localPath: juanosPath,
-    repositoryUrl: process.env.JUANOS_REPOSITORY_URL,
+    repositoryUrl: juanosRepository.url,
     defaultBranch: process.env.JUANOS_DEFAULT_BRANCH || "main",
     deploymentType: "docker-compose",
     serviceName: "api",

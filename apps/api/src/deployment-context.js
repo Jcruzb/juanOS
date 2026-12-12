@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { runGit } from "./git.js";
-import { repositoryIdentity } from "./repository-identity.js";
+import { repositoryIdentity, repositoryMismatchMessage } from "./repository-identity.js";
 import { assertNormalizedApplication, deploymentConfigurationHash, deploymentPlanHash, assertSafeDeploymentPlan } from "./deployment-plan.js";
 
 const codeOperations = new Set(["deploy", "update", "repair"]);
@@ -27,7 +27,7 @@ export async function inspectDeploymentRepository(application, { operation = "",
     if (updating) {
       if (currentBranch !== defaultBranch) throw conflict("BRANCH_MISMATCH", `La copia está en ${currentBranch || "HEAD separado"}, pero la configuración indica ${defaultBranch}. Alinea la rama y genera otro plan.`);
       repositoryOrigin = (await runGit(localPath, ["remote", "get-url", "origin"])).stdout.trim();
-      if (repositoryIdentity(repositoryOrigin) !== repositoryIdentity(repositoryUrl)) throw conflict("REPOSITORY_MISMATCH", "El remoto origin no coincide con el repositorio configurado. Revisa la configuración.");
+      if (repositoryIdentity(repositoryOrigin) !== repositoryIdentity(repositoryUrl)) throw conflict("REPOSITORY_MISMATCH", repositoryMismatchMessage(repositoryOrigin, repositoryUrl));
       if (refreshTarget) {
         await runGit(localPath, ["fetch", "--no-tags", "origin", `refs/heads/${defaultBranch}`]);
         targetCommit = (await runGit(localPath, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"])).stdout.trim();

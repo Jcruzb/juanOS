@@ -1,4 +1,4 @@
-import { healthCheckSchema, strategyConfigurationKeys } from "@juanos/shared";
+import { healthCheckSchema, repositoryUrlSchema, strategyConfigurationKeys } from "@juanos/shared";
 
 const CONFIG_FIELDS = ["workingDirectory", "pythonVenv", "requirements", "collectstatic", "backupStrategy", "buildOutputDir"];
 const NGINX_FIELDS = ["nginxEnabled", "nginxKind", "domain", "nginxWebPort", "nginxApiPort"];
@@ -9,7 +9,7 @@ const START_TOKEN = /^[A-Za-z0-9_./:=,@+%-]+$/;
 
 export const CONFIGURATION_LABELS = {
   healthUrl: "URL de comprobación de salud", healthExpectedStatus: "Estado HTTP esperado",
-  defaultBranch: "Rama de despliegue", applicationType: "Tipo de aplicación", strategy: "Estrategia", serviceName: "Servicio principal",
+  repositoryUrl: "Repositorio Git", defaultBranch: "Rama de despliegue", applicationType: "Tipo de aplicación", strategy: "Estrategia", serviceName: "Servicio principal",
   workingDirectory: "Directorio de trabajo", pythonVenv: "Entorno Python", requirements: "Archivo de dependencias", collectstatic: "Recopilar estáticos Django",
   backupStrategy: "Respaldo previo a migraciones", buildOutputDir: "Carpeta generada del frontend",
   domain: "Dominio", nginxEnabled: "Publicar con Nginx", nginxKind: "Tipo de publicación", port: "Puerto de la app",
@@ -72,6 +72,7 @@ export function configurationForm(application) {
   const unit = config.systemdUnit || {};
   return {
     healthUrl: application.healthCheck?.url || "", healthExpectedStatus: application.healthCheck?.expectedStatus || 200,
+    repositoryUrl: application.repositoryUrl || "",
     defaultBranch: application.defaultBranch || "main", applicationType: application.applicationType || "other",
     strategy: application.strategy || "systemd", serviceName: application.serviceName || "",
     workingDirectory: config.workingDirectory || ".", pythonVenv: config.pythonVenv || "venv",
@@ -110,6 +111,12 @@ export function configurationErrors(application, form) {
   const current = configurationForm(application);
   const changed = (key) => current[key] !== form[key];
   const errors = {};
+  const repositoryUrl = String(form.repositoryUrl || "").trim();
+  if (changed("repositoryUrl") && !repositoryUrlSchema.safeParse(repositoryUrl).success) {
+    errors.repositoryUrl = "Escribe la URL del repositorio, por ejemplo https://github.com/usuario/app.git o git@github.com:usuario/app.git.";
+  } else if (changed("repositoryUrl") && /^[a-z]+:\/\/[^/]*@/i.test(repositoryUrl)) {
+    errors.repositoryUrl = "No incluyas usuario ni contraseña en la URL; JuanOS usa las credenciales del servidor.";
+  }
   const domain = String(form.domain || "").trim();
   if (changed("domain") && domain && !HOSTNAME.test(domain)) {
     errors.domain = "Escribe un dominio válido, por ejemplo app.midominio.com (sin https:// ni barras).";
@@ -194,6 +201,7 @@ export function configurationPayload(application, edited) {
   const healthCheck = Object.fromEntries(Object.entries(application.healthCheck || {}).filter(([key]) => Object.hasOwn(healthCheckSchema.shape, key)));
   return {
     confirm: true, expectedUpdatedAt: application.updatedAt,
+    ...(current.repositoryUrl !== form.repositoryUrl ? { repositoryUrl: String(form.repositoryUrl).trim() } : {}),
     defaultBranch: form.defaultBranch, applicationType: form.applicationType,
     strategy: form.strategy, serviceName: form.serviceName, strategyConfig,
     ...(form.healthUrl ? { healthCheck: { ...healthCheck, url: form.healthUrl, expectedStatus: Number(form.healthExpectedStatus) } } : {})

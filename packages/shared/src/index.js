@@ -91,9 +91,19 @@ export const healthCheckSchema = z.object({
   responseMatch: z.string().max(500).optional()
 }).strict();
 
+export const repositoryUrlSchema = z.string().max(500).refine((value) => {
+  if (/^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+(?:\.git)?$/.test(value)) return true;
+  try {
+    return ["https:", "ssh:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}, "URL de repositorio no válida");
+
 export const projectConfigurationPatchSchema = z.object({
   confirm: z.literal(true),
   expectedUpdatedAt: z.string().datetime({ offset: true }),
+  repositoryUrl: repositoryUrlSchema.optional(),
   defaultBranch: branchNameSchema.optional(),
   applicationType: z.enum(["frontend", "backend", "fullstack", "django", "other"]).optional(),
   strategy: z.enum(["static_nginx", "pm2", "systemd", "docker", "docker_compose"]).optional(),
@@ -109,14 +119,7 @@ export const projectSchema = z.object({
   name: z.string().trim().min(2).max(80),
   slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(63),
   localPath: z.string().startsWith("/").max(500),
-  repositoryUrl: z.string().max(500).refine((value) => {
-    if (/^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+(?:\.git)?$/.test(value)) return true;
-    try {
-      return ["https:", "ssh:"].includes(new URL(value).protocol);
-    } catch {
-      return false;
-    }
-  }, "URL de repositorio no válida"),
+  repositoryUrl: repositoryUrlSchema,
   defaultBranch: branchNameSchema.default("main"),
   installCommand: safeCommand,
   buildCommand: safeCommand,

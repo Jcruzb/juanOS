@@ -18,6 +18,9 @@ aplicaciones en su VPS (`juanos.juancarloscruz.tech`). Producción ejecuta la ra
   y el registro de la reparación de noviembre de 2026.
 - Alta rápida: `apps/api/src/repository-inspection.js` (análisis del repositorio sin ejecutar nada) y
   `apps/web/src/QuickSetup.jsx` / `quickSetup.js` (pantalla única con recomendaciones).
+- Configuración (`ProjectConfiguration.jsx` / `projectConfiguration.js`, PATCH en `apps/api/src/projects.js`)
+  permite editar el «Repositorio Git»; el seed de JuanOS (`apps/api/scripts/seed.js` +
+  `src/seed-repository.js`) ignora el ejemplo `github.com/owner/` y usa el `origin` del checkout.
 - Terminal web: botón «Pegar» y hoja de pegado para móvil (`TerminalView` en `App.jsx`, saneado en
   `apps/web/src/terminalPaste.js`; ver `docs/mobile-ux.md`).
 

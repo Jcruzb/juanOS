@@ -40,3 +40,15 @@ la auditoría. No montes claves privadas de otros usuarios del host dentro del c
 El primer certificado debe existir antes de arrancar la configuración HTTPS. Si el puerto 80
 está ocupado, detén temporalmente solo el proxy, solicita/renueva el certificado y vuelve a
 iniciarlo.
+
+## «El remoto origin (…) no coincide con el repositorio configurado (…)»
+
+El plan (código `REPOSITORY_MISMATCH`) se bloquea porque `git remote get-url origin` del checkout
+no apunta al repositorio guardado de la aplicación. El mensaje muestra ambos valores sin
+credenciales. Corrige el campo **Repositorio Git** en la pestaña Configuración (también para
+JuanOS) o el remoto del checkout y genera otro plan.
+
+En JuanOS el seed de la API (`apps/api/scripts/seed.js`, en cada arranque) trata
+`JUANOS_REPOSITORY_URL` vacío o con el ejemplo `github.com/owner/` como no definido y usa el
+`origin` del checkout de `JUANOS_PROJECT_PATH`. Nunca sustituye una URL real guardada por el
+ejemplo. Lo recomendable es poner la URL real en `JUANOS_REPOSITORY_URL` del `.env` de Compose.

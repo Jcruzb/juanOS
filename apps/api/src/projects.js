@@ -6,6 +6,7 @@ import { runGit } from "./git.js";
 import { deploymentAuthorizationView, generatedServiceName } from "./deployment-authorization.js";
 import { z } from "zod";
 import { inspectRepository } from "./repository-inspection.js";
+import { redactRepositoryUrl } from "./repository-identity.js";
 
 const selectProject = `SELECT p.id, p.name, p.slug, p.local_path AS "localPath",
   p.repository_url AS "repositoryUrl", p.default_branch AS "defaultBranch",
@@ -198,6 +199,7 @@ export async function updateProjectConfiguration(db, applicationId, payload, req
     // Lock order is shared with deployment planning/confirmation: project, then deployments.
     const selected = await transaction.query(
       `SELECT p.id, p.slug, p.local_path AS "localPath", p.default_branch AS "defaultBranch",
+       p.repository_url AS "repositoryUrl",
        p.application_type AS "applicationType", p.service_name AS "serviceName",
        p.updated_at AS "updatedAt", ds.strategy, ds.config AS "strategyConfig"
        FROM projects p LEFT JOIN deployment_strategies ds ON ds.application_id = p.id
@@ -231,6 +233,7 @@ export async function updateProjectConfiguration(db, applicationId, payload, req
       throw configurationError("Revisa explícitamente toda la configuración de la aplicación importada", "CONFIGURATION_REVIEW_REQUIRED");
     }
     const values = {
+      repositoryUrl: input.repositoryUrl ?? current.repositoryUrl,
       defaultBranch: input.defaultBranch ?? current.defaultBranch,
       applicationType: input.applicationType ?? current.applicationType,
       strategy: input.strategy ?? current.strategy,
@@ -267,16 +270,19 @@ export async function updateProjectConfiguration(db, applicationId, payload, req
     }
     const updated = await transaction.query(
       `UPDATE projects SET default_branch = $2, application_type = $3, service_name = $4,
-       deployment_type = $5, expected_state = expected_state || $6::jsonb,
+       deployment_type = $5, expected_state = expected_state || $6::jsonb, repository_url = $7,
        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond')
        WHERE id = $1 RETURNING updated_at AS "updatedAt"`,
       [applicationId, values.defaultBranch, values.applicationType, values.serviceName,
         values.strategy === "docker_compose" ? "docker-compose" : "systemd",
-        JSON.stringify({ branch: values.defaultBranch, strategy: values.strategy })]
+        JSON.stringify({ branch: values.defaultBranch, strategy: values.strategy }), values.repositoryUrl]
     );
     await transaction.query(
-      `UPDATE repositories SET default_branch = $2, updated_at = now() WHERE application_id = $1`,
-      [applicationId, values.defaultBranch]
+      `UPDATE repositories SET default_branch = $2, repository_url = $3,
+       provider = CASE WHEN $4::boolean THEN $5 ELSE provider END, updated_at = now()
+       WHERE application_id = $1`,
+      [applicationId, values.defaultBranch, values.repositoryUrl,
+        values.repositoryUrl !== current.repositoryUrl, providerFor(values.repositoryUrl)]
     );
     await transaction.query(
       `INSERT INTO deployment_strategies (application_id, strategy, config) VALUES ($1,$2,$3::jsonb)
@@ -313,9 +319,9 @@ export async function updateProjectConfiguration(db, applicationId, payload, req
     await writeAudit(transaction, request, {
       action: "application.configuration_updated", resourceType: "application", resourceId: applicationId,
       metadata: {
-        previous: { defaultBranch: current.defaultBranch, applicationType: current.applicationType,
+        previous: { repositoryUrl: redactRepositoryUrl(current.repositoryUrl), defaultBranch: current.defaultBranch, applicationType: current.applicationType,
           strategy: current.strategy, serviceName: current.serviceName, strategyConfig: previousOperational },
-        next: { ...values, strategyConfig: operational, ...(input.healthCheck ? { healthCheck: input.healthCheck } : {}) },
+        next: { ...values, repositoryUrl: redactRepositoryUrl(values.repositoryUrl), strategyConfig: operational, ...(input.healthCheck ? { healthCheck: input.healthCheck } : {}) },
         invalidatedPlanIds: waiting, hostPolicyUnchanged: true
       }
     });
