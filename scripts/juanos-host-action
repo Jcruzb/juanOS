@@ -111,11 +111,28 @@ function safeNameList(value, label) {
 }
 
 function command(executable, args, options = {}) {
+  const environment = { ...options.env };
+  if (executable === "docker") {
+    // The worker keeps /root read-only. Buildx needs writable client state.
+    // Keep it in a root-owned directory already allowed by the worker unit.
+    const parent = "/etc/juanos";
+    const parentStat = fs.lstatSync(parent);
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink() || parentStat.uid !== 0 || (parentStat.mode & 0o022)) {
+      throw new Error("Directorio de configuraciÃ³n Docker inseguro");
+    }
+    const directory = path.join(parent, "docker-client");
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== 0 || (stat.mode & 0o077)) {
+      throw new Error("Estado de cliente Docker inseguro");
+    }
+    environment.DOCKER_CONFIG = directory;
+  }
   const child = spawn(executable, args, {
     cwd: options.cwd,
     env: {
       PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-      ...(options.env || {})
+      ...environment
     },
     stdio: options.capture ? ["ignore", "pipe", "pipe"] : "inherit",
     shell: false
@@ -188,7 +205,27 @@ function nginxLocations(app) {
     proxy_read_timeout 1h;
     proxy_buffering off;
   }` : "";
-  return `${apiLocations}
+  const exactRoutes = (nginx.exactRoutes || []).map((route) => {
+    if (!/^\/[a-z0-9/_-]+$/.test(route.path || "") || route.path.includes("//")) {
+      fail("Ruta exacta Nginx no válida");
+    }
+    const upstream = safePort(route.upstreamPort);
+    const body = route.maxBodyMiB ?? 1;
+    const timeout = route.readTimeoutSeconds ?? 60;
+    if (!Number.isInteger(body) || body < 1 || body > 128 ||
+        !Number.isInteger(timeout) || timeout < 1 || timeout > 300) {
+      fail("Límites de ruta Nginx no válidos");
+    }
+    return `
+  location = ${route.path} {
+    proxy_pass http://127.0.0.1:${upstream};
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Host $host;
+    client_max_body_size ${body}m;
+    proxy_read_timeout ${timeout}s;
+  }`;
+  }).join("\n");
+  return `${apiLocations}${exactRoutes}
   location / {
     proxy_pass http://127.0.0.1:${webPort};
     proxy_http_version 1.1;
@@ -387,6 +424,15 @@ async function runAction(action, values, app) {
   if (action.startsWith("compose-")) {
     const composeFile = composeTarget(app, values);
     const base = ["compose", "--file", composeFile];
+    if (app.compose?.envFile) {
+      const envFile = app.compose.envFile;
+      if (!path.isAbsolute(envFile)) fail("Compose envFile debe ser absoluto");
+      const stat = fs.lstatSync(envFile);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== 0 || (stat.mode & 0o022)) {
+        fail("Compose envFile debe ser un archivo root-owned no modificable");
+      }
+      base.push("--env-file", envFile);
+    }
     if (action === "compose-pull") await command("docker", [...base, "pull"], { cwd: projectPath });
     if (action === "compose-build") await command("docker", [...base, "build"], { cwd: projectPath });
     if (action === "compose-up") await command("docker", [...base, "up", "-d", "--remove-orphans"], { cwd: projectPath });
