@@ -1,6 +1,8 @@
 import ProjectConfiguration from "./ProjectConfiguration.jsx";
+import QuickSetupModal from "./QuickSetup.jsx";
+import { CONFIRM_PLAN_LABEL, planHandoffNotice } from "./quickSetup.js";
 import { deploymentAuthorizationState, hostAuthorizationSummary } from "./projectConfiguration.js";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
@@ -160,81 +162,6 @@ function ProjectCard({ project, onOpen, onDetail, onRemove, removing }) {
       </div>
     </article>
   );
-}
-
-function NewProjectModal({ onClose }) {
-  const queryClient = useQueryClient();
-  const [step, setStep] = useState(0);
-  const [form, setForm] = useState({
-    name: "", slug: "", localPath: "/srv/juanos/projects/", repositoryUrl: "https://github.com/",
-    defaultBranch: "main", installCommand: "", buildCommand: "", deployCommand: "",
-    deploymentType: "systemd", serviceName: "", applicationType: "other",
-    strategy: "systemd", isJuanOS: false, workingDirectory: ".", buildOutputDir: "dist",
-    composeFile: "compose.yml", dockerfile: "Dockerfile", port: "", domain: "",
-    healthUrl: "", activateSsl: false
-  });
-  const create = useMutation({
-    mutationFn: () => api("/projects", {
-      method: "POST",
-      body: JSON.stringify({
-        ...form,
-        port: undefined,
-        workingDirectory: undefined,
-        buildOutputDir: undefined,
-        composeFile: undefined,
-        dockerfile: undefined,
-        healthUrl: undefined,
-        activateSsl: undefined,
-        domain: form.domain || undefined,
-        strategyConfig: {
-          workingDirectory: form.workingDirectory,
-          buildOutputDir: form.buildOutputDir,
-          composeFile: form.strategy === "docker_compose" ? form.composeFile : undefined,
-          dockerfile: form.strategy === "docker" ? form.dockerfile : undefined,
-          port: form.port ? Number(form.port) : undefined,
-          hasBuild: form.applicationType !== "other",
-          serviceName: form.serviceName,
-          processName: form.strategy === "pm2" ? form.serviceName : undefined,
-          nginx: { enabled: form.strategy === "static_nginx" || Boolean(form.domain) },
-          ssl: form.domain ? { activate: form.activateSsl, domain: form.domain, includeWww: false } : undefined
-        },
-        healthCheck: form.healthUrl ? {
-          url: form.healthUrl, expectedStatus: 200, timeoutMs: 5000, retries: 3
-        } : undefined
-      })
-    }),
-    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ["projects"] }); onClose(); }
-  });
-  const update = (key, value) => setForm((current) => {
-    const next = { ...current, [key]: value };
-    if (key === "slug" && (!current.localPath || current.localPath.startsWith("/srv/juanos/projects/"))) {
-      next.localPath = `/srv/juanos/projects/${value}`;
-    }
-    return next;
-  });
-  const steps = ["Repositorio", "Análisis", "Configuración", "Dominio / salud", "Plan"];
-  const canContinue = step === 0
-    ? form.name.length >= 2 && form.slug.length >= 2 && form.repositoryUrl.startsWith("http")
-    : step === 1 ? Boolean(form.applicationType && form.strategy && form.serviceName)
-      : step === 2 ? Boolean(form.localPath && form.workingDirectory) : true;
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-    <section className="project-modal wizard-modal" role="dialog" aria-modal="true" aria-label="Nuevo proyecto">
-      <div className="modal-head"><div><span className="eyebrow">Paso {step + 1} de {steps.length}</span><h2>{steps[step]}</h2></div><button onClick={onClose}>×</button></div>
-      <div className="wizard-progress">{steps.map((label, index) => <span className={index <= step ? "active" : ""} key={label}><i />{label}</span>)}</div>
-      <form onSubmit={(e) => { e.preventDefault(); if (step === steps.length - 1 && e.nativeEvent.submitter?.type === "submit") create.mutate(); }}>
-        {step === 0 && <><label>Repositorio Git<input type="url" value={form.repositoryUrl} onChange={(e) => update("repositoryUrl", e.target.value)} required /></label><div className="form-grid"><label>Nombre<input value={form.name} onChange={(e) => update("name", e.target.value)} required /></label><label>Slug<input value={form.slug} onChange={(e) => update("slug", e.target.value)} pattern="[a-z0-9-]+" required /></label></div><label>Rama principal<input value={form.defaultBranch} onChange={(e) => update("defaultBranch", e.target.value)} required /></label></>}
-        {step === 1 && <><p className="wizard-note"><Search size={15} /> El repositorio se clonará y se verificará dentro del plan. Confirma ahora la clasificación; JuanOS nunca adivina una estrategia ambigua.</p><div className="form-grid">
-          <label>Tipo de aplicación<select value={form.applicationType} onChange={(e) => update("applicationType", e.target.value)}><option value="frontend">Frontend</option><option value="backend">Backend</option><option value="fullstack">Fullstack</option><option value="django">Django</option><option value="other">Otro</option></select></label>
-          <label>Estrategia<select value={form.strategy} onChange={(e) => { update("strategy", e.target.value); update("deploymentType", e.target.value.startsWith("docker") ? "docker-compose" : "systemd"); }}><option value="static_nginx">Static + Nginx</option><option value="pm2">PM2</option><option value="systemd">systemd</option><option value="docker">Docker</option><option value="docker_compose">Docker Compose</option></select></label>
-        </div><label>Servicio principal<input value={form.serviceName} onChange={(e) => update("serviceName", e.target.value)} placeholder="api" required /></label></>}
-        {step === 2 && <><label>Ruta autorizada<input value={form.localPath} onChange={(e) => update("localPath", e.target.value)} required /></label><div className="form-grid"><label>Directorio de trabajo<input value={form.workingDirectory} onChange={(e) => update("workingDirectory", e.target.value)} required /></label><label>Puerto del host (loopback, opcional)<input inputMode="numeric" value={form.port} onChange={(e) => update("port", e.target.value)} /></label></div>{form.strategy === "static_nginx" && <label>Salida del build<input value={form.buildOutputDir} onChange={(e) => update("buildOutputDir", e.target.value)} /></label>}{form.strategy === "docker_compose" && <label>Compose file<input value={form.composeFile} onChange={(e) => update("composeFile", e.target.value)} /></label>}{form.strategy === "docker" && <label>Dockerfile<input value={form.dockerfile} onChange={(e) => update("dockerfile", e.target.value)} /></label>}</>}
-        {step === 3 && <><label>Dominio (opcional)<input value={form.domain} onChange={(e) => update("domain", e.target.value)} placeholder="app.ejemplo.com" /></label><label>Health check HTTP (opcional)<input type="url" value={form.healthUrl} onChange={(e) => update("healthUrl", e.target.value)} placeholder="https://app.ejemplo.com/health" /></label>{form.domain && <label className="check-label"><input type="checkbox" checked={form.activateSsl} onChange={(e) => update("activateSsl", e.target.checked)} /> Activar SSL en el despliegue (puede dejarse para después)</label>}<label className="check-label"><input type="checkbox" checked={form.isJuanOS} onChange={(e) => update("isJuanOS", e.target.checked)} /> Esta aplicación es JuanOS y debe protegerse</label></>}
-        {step === 4 && <div className="wizard-plan"><p><strong>Repositorio</strong><span>{form.repositoryUrl} · {form.defaultBranch}</span></p><p><strong>Aplicación</strong><span>{form.applicationType} · {form.strategy}</span></p><p><strong>Destino</strong><span>{form.localPath}</span></p><p><strong>Servicio</strong><span>{form.serviceName}{form.port ? ` · puerto ${form.port}` : ""}</span></p><p><strong>Dominio</strong><span>{form.domain || "Sin dominio"}{form.activateSsl ? " · activar SSL" : ""}</span></p><p className="wizard-note"><ShieldCheck size={15} /> Registrar no ejecuta nada. Después JuanOS generará un plan inmutable para clonar, construir, publicar y comprobar salud.</p></div>}
-        {create.error && <p className="form-error">{create.error.message}</p>}
-        <div className="modal-actions"><button type="button" onClick={() => step === 0 ? onClose() : setStep((current) => current - 1)}>{step === 0 ? "Cancelar" : "Atrás"}</button>{step < steps.length - 1 ? <button key="next-step" type="button" className="primary-button small" disabled={!canContinue} onClick={() => setStep((current) => current + 1)}>Continuar <ChevronRight size={15} /></button> : <button key="register" type="submit" className="primary-button small" disabled={create.isPending}>{create.isPending ? "Registrando…" : "Registrar y continuar"}</button>}</div>
-      </form>
-    </section>
-  </div>;
 }
 
 function ImportProjectModal({ onClose }) {
@@ -570,7 +497,7 @@ function DeploymentAuthorizationCard({ authorization }) {
   </article>;
 }
 
-function DeploymentsView({ projects, initialProjectId = "", initialOperation = "update" }) {
+function DeploymentsView({ projects, initialProjectId = "", initialOperation = "update", initialPlan = null, initialPlanError = null, onInitialPlanShown = undefined }) {
   const queryClient = useQueryClient();
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const projectId = selectedProjectId || initialProjectId || projects[0]?.id || "";
@@ -578,7 +505,10 @@ function DeploymentsView({ projects, initialProjectId = "", initialOperation = "
     ? initialOperation
     : "update";
   const [operation, setOperation] = useState(validInitialOperation);
-  const [pendingPlan, setPendingPlan] = useState(null);
+  // Alta rápida: el plan deploy ya generado (o el motivo por el que no se pudo) llega una sola vez.
+  const [pendingPlan, setPendingPlan] = useState(initialPlan);
+  const [handoffNotice, setHandoffNotice] = useState(() => initialPlan || initialPlanError !== null ? planHandoffNotice(initialPlanError) : null);
+  useEffect(() => { onInitialPlanShown?.(); }, [onInitialPlanShown]);
   const [liveLog, setLiveLog] = useState("");
   const deployments = useQuery({
     queryKey: ["deployments", projectId],
@@ -603,7 +533,7 @@ function DeploymentsView({ projects, initialProjectId = "", initialOperation = "
       method: "POST",
       body: JSON.stringify({ applicationId: projectId, operation })
     }),
-    onSuccess: (result) => setPendingPlan(result)
+    onSuccess: (result) => { setPendingPlan(result); setHandoffNotice(null); }
   });
   const confirmPlan = useMutation({
     mutationFn: () => api(`/deployments/${pendingPlan.deploymentId}/confirm`, {
@@ -612,6 +542,7 @@ function DeploymentsView({ projects, initialProjectId = "", initialOperation = "
     }),
     onSuccess: ({ deploymentId }) => {
       setPendingPlan(null);
+      setHandoffNotice(null);
       queryClient.invalidateQueries({ queryKey: ["deployments", projectId] });
       window.setTimeout(() => connectToDeployment(deploymentId), 350);
     }
@@ -625,7 +556,8 @@ function DeploymentsView({ projects, initialProjectId = "", initialOperation = "
   });
   return (
     <section className="deploy-screen">
-      <div className="deploy-head"><div><span className="eyebrow">Plan → confirmación → worker</span><h1>Despliegues</h1></div><div className="deploy-controls"><select value={projectId} onChange={(e) => { setSelectedProjectId(e.target.value); setPendingPlan(null); setLiveLog(""); }}>{projects.map((project) => <option key={project.id} value={project.id}>{project.isJuanOS ? "JuanOS · ESTA APLICACIÓN" : project.name}</option>)}</select><select value={operation} onChange={(event) => setOperation(event.target.value)}><option value="update">Actualizar</option><option value="deploy">Desplegar</option><option value="restart">Reiniciar</option><option value="repair">Reparar</option><option value="rollback">Rollback release</option><option value="ssl_test">Probar SSL</option><option value="recovery">Crear recovery</option><option value="recovery_test">Probar recovery</option></select><button className="primary-button small" disabled={!projectId || createPlan.isPending} onClick={() => createPlan.mutate()}><Rocket size={16} /> Generar plan</button></div></div>
+      <div className="deploy-head"><div><span className="eyebrow">Plan → confirmación → worker</span><h1>Despliegues</h1></div><div className="deploy-controls"><select value={projectId} onChange={(e) => { setSelectedProjectId(e.target.value); setPendingPlan(null); setHandoffNotice(null); setLiveLog(""); }}>{projects.map((project) => <option key={project.id} value={project.id}>{project.isJuanOS ? "JuanOS · ESTA APLICACIÓN" : project.name}</option>)}</select><select value={operation} onChange={(event) => setOperation(event.target.value)}><option value="update">Actualizar</option><option value="deploy">Desplegar</option><option value="restart">Reiniciar</option><option value="repair">Reparar</option><option value="rollback">Rollback release</option><option value="ssl_test">Probar SSL</option><option value="recovery">Crear recovery</option><option value="recovery_test">Probar recovery</option></select><button className="primary-button small" disabled={!projectId || createPlan.isPending} onClick={() => createPlan.mutate()}><Rocket size={16} /> Generar plan</button></div></div>
+      {handoffNotice && <div className={`plan-handoff ${handoffNotice.tone}`} role={handoffNotice.tone === "error" ? "alert" : "status"}>{handoffNotice.tone === "error" ? <AlertTriangle size={16} /> : <ShieldCheck size={16} />}<p>{handoffNotice.text}{handoffNotice.detail && <small className="plan-handoff-detail">{handoffNotice.detail}</small>}{handoffNotice.hint && <small>{handoffNotice.hint}</small>}</p></div>}
       {createPlan.error && <div className="form-error">{createPlan.error.message}</div>}
       {pendingPlan && <section className="plan-review">
         <header><div><span className="eyebrow">Plan inmutable</span><h2>Revisa antes de ejecutar</h2></div><code>{pendingPlan.planHash.slice(0, 12)}</code></header>
@@ -642,7 +574,7 @@ function DeploymentsView({ projects, initialProjectId = "", initialOperation = "
         {pendingPlan.plan.warnings.map((warning) => <p className="warning-box" key={warning.code}><AlertTriangle size={15} /> {warning.message}</p>)}
         <ol>{pendingPlan.plan.steps.map((step) => <li key={step.stepKey} className={step.action === "host_authorize" ? "plan-step-authorize" : undefined}><span>{pendingPlan.plan.steps.indexOf(step) + 1}</span><div><strong>{step.name}</strong><small>{step.action === "host_authorize" ? "Registro de permisos en el servidor" : step.action}{step.requiresSudo ? " · requiere privilegios limitados" : ""}</small>{step.action === "host_authorize" && <HostAuthorizationStep spec={step.input?.spec} />}</div></li>)}</ol>
         {(confirmPlan.error || cancelPlan.error) && <p className="form-error">{(confirmPlan.error || cancelPlan.error).message}</p>}
-        <div className="plan-actions"><button disabled={cancelPlan.isPending || confirmPlan.isPending} onClick={() => cancelPlan.mutate()}>{cancelPlan.isPending ? "Cancelando…" : "Cancelar"}</button><button className="primary-button small" disabled={confirmPlan.isPending || cancelPlan.isPending} onClick={() => confirmPlan.mutate()}>{confirmPlan.isPending ? "Encolando…" : "Confirmar y ejecutar"}</button></div>
+        <div className="plan-actions"><button disabled={cancelPlan.isPending || confirmPlan.isPending} onClick={() => cancelPlan.mutate()}>{cancelPlan.isPending ? "Cancelando…" : "Cancelar"}</button><button className="primary-button small" disabled={confirmPlan.isPending || cancelPlan.isPending} onClick={() => confirmPlan.mutate()}>{confirmPlan.isPending ? "Encolando…" : CONFIRM_PLAN_LABEL}</button></div>
       </section>}
       {liveLog && <pre className="live-log">{liveLog}</pre>}
       <div className="deployment-list">{(deployments.data?.deployments || []).map((item) => <article key={item.id}><span className={`deployment-status ${item.status}`} /><div><strong>{item.projectName}</strong><small>{item.operation} · {item.branch} · {(item.commitSha || "").slice(0, 8)}</small></div><b>{item.status}</b><time>{new Date(item.startedAt).toLocaleString()}</time>{item.status === "waiting_confirmation" && item.plan && <button onClick={() => { createPlan.reset(); setPendingPlan({ deploymentId: item.id, plan: item.plan, planHash: item.planHash }); }}>Revisar o cancelar</button>}</article>)}</div>
@@ -858,7 +790,7 @@ function OperationalLogsPanel({ projectId }) {
   </section>;
 }
 
-function ApplicationDetail({ projectId, projects, initialTab, initialOperation, onBack, onTabChange }) {
+function ApplicationDetail({ projectId, projects, initialTab, initialOperation, onBack, onTabChange, handoff = null, onHandoffShown = undefined }) {
   const queryClient = useQueryClient();
   const tab = initialTab || "summary";
   const detail = useQuery({
@@ -899,7 +831,7 @@ function ApplicationDetail({ projectId, projects, initialTab, initialOperation, 
       <article className="state-comparison"><h3>Configurado vs observado</h3><div><section><small>Esperado</small><pre>{JSON.stringify(application.expectedState || {}, null, 2)}</pre></section><section><small>Observado</small><pre>{JSON.stringify(application.observedState || {}, null, 2)}</pre></section></div><p>JuanOS no sobrescribe cambios manuales sin confirmación.</p><div className="state-actions"><button onClick={() => acceptObserved.mutate()}>Sincronizar desde observado</button><button onClick={() => onTabChange("deployments")}>Restaurar con plan repair</button><button onClick={() => ignoreObserved.mutate()}>Ignorar 1 hora</button></div>{(acceptObserved.error || ignoreObserved.error) && <p className="form-error">{(acceptObserved.error || ignoreObserved.error).message}</p>}</article>
       {(detail.data.alerts || []).length > 0 && <article><h3>Necesita atención</h3>{detail.data.alerts.map((alert) => <p className={`alert-line ${alert.severity}`} key={alert.id}><AlertTriangle size={15} /> <span><strong>{alert.title}</strong><small>{alert.detail}</small></span></p>)}</article>}
     </div>}
-    {tab === "deployments" && <DeploymentsView projects={projects} initialProjectId={projectId} initialOperation={initialOperation} />}
+    {tab === "deployments" && <DeploymentsView projects={projects} initialProjectId={projectId} initialOperation={initialOperation} initialPlan={handoff?.plan || null} initialPlanError={handoff ? handoff.planError || null : null} onInitialPlanShown={handoff ? onHandoffShown : undefined} />}
     {tab === "logs" && <OperationalLogsPanel projectId={projectId} />}
     {tab === "variables" && <EnvironmentsView projects={projects} initialProjectId={projectId} />}
     {tab === "services" && <div className="service-grid">{(detail.data.services || []).map((service) => <article key={service.id}><Layers3 size={18} /><div><strong>{service.name}</strong><small>{service.serviceType} · {service.status}</small><code>{service.workingDirectory}</code></div></article>)}</div>}
@@ -967,6 +899,8 @@ function Dashboard({ user, onLogout }) {
   const requestedOperation = new URLSearchParams(location.search).get("operation") || "update";
   const [showNewProject, setShowNewProject] = useState(false);
   const [showImportProject, setShowImportProject] = useState(false);
+  // Resultado del alta rápida pendiente de mostrar en la pestaña de despliegues de la app nueva.
+  const [quickSetupHandoff, setQuickSetupHandoff] = useState(null);
   const projectsQuery = useQuery({ queryKey: ["projects"], queryFn: () => api("/projects") });
   const overview = useQuery({ queryKey: ["overview"], queryFn: () => api("/overview") });
   const projects = projectsQuery.data?.projects || [];
@@ -992,6 +926,12 @@ function Dashboard({ user, onLogout }) {
       ? `${pathForProject(projectId, "deployments")}?operation=ssl_test`
       : `${pathForSubtab("Actividad", "deployments")}?operation=ssl_test`
   );
+  const finishQuickSetup = ({ projectId, plan, planError }) => {
+    setShowNewProject(false);
+    setQuickSetupHandoff({ projectId, plan, planError });
+    navigateTo(`${pathForProject(projectId, "deployments")}?operation=deploy`);
+  };
+  const clearQuickSetupHandoff = useCallback(() => setQuickSetupHandoff(null), []);
   const disk = overview.data?.disk;
   return (
     <div className="app-shell">
@@ -1003,7 +943,7 @@ function Dashboard({ user, onLogout }) {
           <div className="top-actions"><button className="status-pill"><i className={disk?.status === "critical" ? "off" : ""} /> {disk?.value ? `Disco ${disk.value.usedPercent}%` : "VPS no observada"}</button><button className="avatar" title={user.email}>JC</button></div>
         </header>
         <section className={`content ${active === "Terminal" || detail?.tab === "terminal" || detail?.tab === "files" ? "content-workbench" : ""}`}>
-          {detail ? <ApplicationDetail projectId={detail.projectId} initialTab={detail.tab} initialOperation={requestedOperation} projects={projects} onBack={() => navigateTo("/projects")} onTabChange={(tab) => navigateTo(pathForProject(detail.projectId, tab))} />
+          {detail ? <ApplicationDetail projectId={detail.projectId} initialTab={detail.tab} initialOperation={requestedOperation} projects={projects} onBack={() => navigateTo("/projects")} onTabChange={(tab) => navigateTo(pathForProject(detail.projectId, tab))} handoff={quickSetupHandoff?.projectId === detail.projectId ? quickSetupHandoff : null} onHandoffShown={clearQuickSetupHandoff} />
             : active === "Terminal" ? <TerminalView projects={projects} />
               : active === "Actividad" ? <OperationsCenter projects={projects} initialTab={subtab} initialOperation={requestedOperation} onTabChange={(tab) => navigateTo(pathForSubtab("Actividad", tab))} onOpenSslPlan={openSslPlan} />
                 : active === "Ajustes" ? <SettingsView initialTab={subtab} onTabChange={(tab) => navigateTo(pathForSubtab("Ajustes", tab))} /> : <>
@@ -1031,7 +971,7 @@ function Dashboard({ user, onLogout }) {
         </section>
       </main>
       <nav className="bottom-nav">{navItems.map(([label, Icon]) => <button key={label} aria-label={label} className={!detail && active === label ? "active" : ""} onClick={() => navigate(label)}><Icon size={20} /><span>{label}</span></button>)}</nav>
-      {showNewProject && <NewProjectModal onClose={() => setShowNewProject(false)} />}
+      {showNewProject && <QuickSetupModal onClose={() => setShowNewProject(false)} onCreated={finishQuickSetup} onImport={() => { setShowNewProject(false); setShowImportProject(true); }} />}
       {showImportProject && <ImportProjectModal onClose={() => setShowImportProject(false)} />}
     </div>
   );

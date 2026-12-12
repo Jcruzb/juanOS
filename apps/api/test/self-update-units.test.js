@@ -27,7 +27,9 @@ async function loadModule() {
 const { installReleaseUnits } = await loadModule();
 const owner = { uid: process.getuid(), gid: process.getgid() };
 
-function fixture(t, { api = "api v1\n", worker = "worker v1\n", needReload = {} } = {}) {
+const DEPLOYMENT = "abcdef12-3456-4789-8abc-def012345678";
+
+function fixture(t, { api = "api v1\n", worker = "worker v1\n", needReload = {}, failSystemdRun = false } = {}) {
   const root = fs.mkdtempSync(path.join(scratchRoot, "self-update-units-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const release = path.join(root, "release");
@@ -40,7 +42,12 @@ function fixture(t, { api = "api v1\n", worker = "worker v1\n", needReload = {} 
   const logs = [];
   const options = {
     targetDirectory: target,
-    run: async (executable, args) => { calls.push([executable, ...args]); },
+    run: async (executable, args) => {
+      calls.push([executable, ...args]);
+      if (failSystemdRun && executable === "systemd-run") throw new Error("systemd-run terminó con código 1");
+    },
+    deploymentId: DEPLOYMENT,
+    stagingDirectory: path.join(root, "staging"),
     capture: async (executable, args) => {
       calls.push([executable, ...args]);
       return needReload[args.at(-1)] ? "yes\n" : "no\n";
@@ -132,20 +139,81 @@ test("nombre de unidad inválido u origen simbólico se omiten", async (t) => {
   assert.deepEqual(fs.readdirSync(f.target), []);
 });
 
-test("EROFS genera aviso y continúa sin fallar", async (t) => {
+function transientCalls(f, worker) {
+  const prefix = ["systemd-run", "--wait", "--collect", "--quiet", "--unit", "juanos-units-abcdef12", "--property=Type=oneshot"];
+  const source = path.join(f.root, "staging", worker);
+  const target = path.join(f.target, worker);
+  return {
+    backup: [...prefix, "/usr/bin/cp", "--no-dereference", "--preserve=mode", target, `${target}.juanos-previous`],
+    install: [...prefix, "/usr/bin/install", "-o", "root", "-g", "root", "-m", "0644", source, target]
+  };
+}
+
+test("EROFS instala fuera del sandbox con systemd-run y hace daemon-reload", async (t) => {
   const f = fixture(t, { worker: "worker v2\n" });
+  fs.writeFileSync(path.join(f.target, "juanos-api.service"), "api v1\n");
   fs.writeFileSync(path.join(f.target, "juanos-worker.service"), "worker v1\n");
-  failCreate(t, "EROFS");
+  failCreate(t, "EROFS", f.target);
+  const result = await installReleaseUnits(f.release, f.units, f.options);
+  assert.deepEqual(result, { updated: ["juanos-worker.service"], reloaded: true });
+  assert.equal(fs.existsSync(path.join(f.root, "staging")), false);
+  const expected = transientCalls(f, "juanos-worker.service");
+  assert.deepEqual(f.calls.filter((call) => call[0] !== "systemctl" || call[1] === "daemon-reload"), [
+    expected.backup,
+    expected.install,
+    ["systemctl", "daemon-reload"]
+  ]);
+  assert.ok(!f.logs.some((line) => line.startsWith("AVISO")));
+});
+
+test("directorio de solo lectura detectado de antemano usa systemd-run sin copia previa si no había unidad", async (t) => {
+  const f = fixture(t);
+  const originalAccess = fs.accessSync;
+  t.mock.method(fs, "accessSync", (file, ...rest) => {
+    if (file === f.target) throw Object.assign(new Error("EROFS: simulated"), { code: "EROFS" });
+    return originalAccess(file, ...rest);
+  });
+  const result = await installReleaseUnits(f.release, f.units, f.options);
+  assert.deepEqual(result, { updated: ["juanos-api.service", "juanos-worker.service"], reloaded: true });
+  assert.deepEqual(f.calls, [
+    transientCalls(f, "juanos-api.service").install,
+    transientCalls(f, "juanos-worker.service").install,
+    ["systemctl", "daemon-reload"]
+  ]);
+  assert.deepEqual(fs.readdirSync(f.target), []);
+});
+
+test("EROFS y fallo de systemd-run generan AVISO con el comando manual y continúan", async (t) => {
+  const f = fixture(t, { worker: "worker v2\n", failSystemdRun: true });
+  fs.writeFileSync(path.join(f.target, "juanos-api.service"), "api v1\n");
+  fs.writeFileSync(path.join(f.target, "juanos-worker.service"), "worker v1\n");
+  failCreate(t, "EROFS", f.target);
   const result = await installReleaseUnits(f.release, f.units, f.options);
   assert.deepEqual(result, { updated: [], reloaded: false });
   assert.equal(f.reloads(), 0);
-  assert.equal(f.logs.length, 2);
-  assert.ok(f.logs.includes(
+  assert.equal(fs.existsSync(path.join(f.root, "staging")), false);
+  assert.deepEqual(f.logs, [
+    "AVISO: systemd-run no pudo instalar juanos-worker.service: systemd-run terminó con código 1",
     "AVISO: no se pudo instalar juanos-worker.service (sistema de archivos de solo lectura); instálala una vez con: " +
     "sudo install -o root -g root -m 0644 /opt/juanos/current/infra/systemd/juanos-worker.service " +
     "/etc/systemd/system/juanos-worker.service && sudo systemctl daemon-reload"
-  ));
+  ]);
   assert.equal(fs.readFileSync(path.join(f.target, "juanos-worker.service"), "utf8"), "worker v1\n");
+});
+
+test("EROFS con staging en un directorio modificable por otros no usa systemd-run", async (t) => {
+  const f = fixture(t, { worker: "worker v2\n" });
+  const unsafeParent = path.join(f.root, "shared");
+  fs.mkdirSync(unsafeParent);
+  fs.chmodSync(unsafeParent, 0o777);
+  failCreate(t, "EROFS", f.target);
+  const result = await installReleaseUnits(f.release, [["juanos-worker.service", "juanos-worker.service"]], {
+    ...f.options, stagingDirectory: path.join(unsafeParent, "staging")
+  });
+  assert.deepEqual(result, { updated: [], reloaded: false });
+  assert.ok(!f.calls.some((call) => call[0] === "systemd-run"));
+  assert.match(f.logs[0], /no root-owned o modificable/);
+  assert.match(f.logs[1], /^AVISO: no se pudo instalar juanos-worker\.service/);
 });
 
 test("otros errores de escritura hacen fallar la instalación", async (t) => {

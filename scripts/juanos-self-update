@@ -154,14 +154,18 @@ function writeBufferAtomically(buffer, target, mode, owner) {
 // `units` es una lista de [nombreUnidad, archivoEnInfraSystemd]. `run`
 // ejecuta (executable, args) y devuelve una promesa; `capture`, opcional,
 // hace lo mismo y resuelve con la salida estándar. Devuelve
-// { updated, reloaded }. Un EROFS (worker antiguo con ProtectSystem=full sin
-// /etc/systemd/system en ReadWritePaths) solo genera un aviso; cualquier otro
-// error se propaga, pero si ya se escribió alguna unidad se hace
-// daemon-reload antes de propagarlo.
+// { updated, reloaded }. Con EROFS (worker antiguo con ProtectSystem=full sin
+// /etc/systemd/system en ReadWritePaths: el self-update hereda su namespace
+// de montaje) la instalación se hace fuera del sandbox con una unidad
+// transitoria (`systemd-run --wait`), como los reinicios; solo si eso también
+// falla se deja un AVISO con el comando manual. Cualquier otro error se
+// propaga, pero si ya se escribió alguna unidad se hace daemon-reload antes.
 export async function installReleaseUnits(release, units, {
   targetDirectory = SYSTEMD_UNIT_DIRECTORY,
   run,
   capture = null,
+  deploymentId = null,
+  stagingDirectory = null,
   log = (line) => process.stdout.write(`${line}\n`),
   owner = { uid: 0, gid: 0 }
 } = {}) {
@@ -170,6 +174,60 @@ export async function installReleaseUnits(release, units, {
   const directoryStat = fs.lstatSync(targetDirectory);
   if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || directoryStat.uid !== owner.uid) {
     throw new Error(`Directorio de unidades inseguro: ${targetDirectory}`);
+  }
+  // Fuera del sandbox con /usr/bin/install y /usr/bin/cp en una unidad
+  // transitoria oneshot, solo con rutas absolutas. El release es una copia
+  // `rsync -a` del checkout y conserva su propietario (no root), así que el
+  // origen que se instala es una copia root-owned del contenido ya leído con
+  // O_NOFOLLOW, escrita en `stagingDirectory` (visible fuera del sandbox; no
+  // vale /tmp por PrivateTmp) y borrada al terminar.
+  const transientUnit = /^[0-9a-f]{8}/i.test(String(deploymentId || ""))
+    ? `juanos-units-${String(deploymentId).slice(0, 8).toLowerCase()}`
+    : null;
+  function assertSafeDirectory(directory, label) {
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== owner.uid || (stat.mode & 0o022) !== 0) {
+      throw new Error(`${label} no root-owned o modificable: ${directory}`);
+    }
+  }
+  async function installOutsideSandbox(content, file, target, hasPrevious) {
+    if (!transientUnit) throw new Error("sin identificador de despliegue para la unidad transitoria");
+    if (!stagingDirectory || !path.isAbsolute(stagingDirectory) || !path.isAbsolute(target)) {
+      throw new Error("rutas no absolutas o sin directorio de staging");
+    }
+    assertSafeDirectory(path.dirname(stagingDirectory), "directorio padre de staging");
+    fs.rmSync(stagingDirectory, { recursive: true, force: true });
+    fs.mkdirSync(stagingDirectory, { mode: 0o700 });
+    try {
+      fs.chownSync(stagingDirectory, owner.uid, owner.gid);
+      assertSafeDirectory(stagingDirectory, "directorio de staging");
+      const staged = path.join(stagingDirectory, file);
+      writeBufferAtomically(content, staged, 0o644, owner);
+      const stagedStat = fs.lstatSync(staged);
+      if (!stagedStat.isFile() || stagedStat.isSymbolicLink() || stagedStat.uid !== owner.uid ||
+          (stagedStat.mode & 0o022) !== 0) {
+        throw new Error(`origen no root-owned o modificable: ${staged}`);
+      }
+      const prefix = [
+        "--wait", "--collect", "--quiet", "--unit", transientUnit, "--property=Type=oneshot"
+      ];
+      if (hasPrevious) {
+        await run("systemd-run", [
+          ...prefix, "/usr/bin/cp", "--no-dereference", "--preserve=mode", target, `${target}.juanos-previous`
+        ]);
+      }
+      await run("systemd-run", [
+        ...prefix, "/usr/bin/install", "-o", "root", "-g", "root", "-m", "0644", staged, target
+      ]);
+    } finally {
+      fs.rmSync(stagingDirectory, { recursive: true, force: true });
+    }
+  }
+  let readOnly = false;
+  try {
+    fs.accessSync(targetDirectory, fs.constants.W_OK);
+  } catch (error) {
+    if (error.code === "EROFS") readOnly = true;
   }
   const updated = [];
   const pendingReload = [];
@@ -182,9 +240,10 @@ export async function installReleaseUnits(release, units, {
         continue;
       }
       seen.add(unit);
+      const source = path.resolve(release, "infra", "systemd", file);
       let next;
       try {
-        next = readRegularNoFollow(path.join(release, "infra", "systemd", file));
+        next = readRegularNoFollow(source);
       } catch (error) {
         if (error.code !== "JUANOS_NOT_REGULAR") throw error;
         log(`AVISO: infra/systemd/${file} no es un archivo regular; ${unit} no se actualiza`);
@@ -214,19 +273,29 @@ export async function installReleaseUnits(release, units, {
         }
         continue;
       }
-      try {
-        if (previous) {
-          const backup = `${target}.juanos-previous`;
-          try {
-            if (fs.lstatSync(backup).isSymbolicLink()) throw new Error(`Copia de unidad insegura (enlace simbólico): ${backup}`);
-          } catch (error) {
-            if (error.code !== "ENOENT") throw error;
-          }
-          writeBufferAtomically(previous, backup, 0o644, owner);
+      const backup = `${target}.juanos-previous`;
+      if (previous) {
+        try {
+          if (fs.lstatSync(backup).isSymbolicLink()) throw new Error(`Copia de unidad insegura (enlace simbólico): ${backup}`);
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
         }
+      }
+      try {
+        if (readOnly) throw Object.assign(new Error("EROFS: read-only file system"), { code: "EROFS" });
+        if (previous) writeBufferAtomically(previous, backup, 0o644, owner);
         writeBufferAtomically(next, target, 0o644, owner);
       } catch (error) {
         if (error.code !== "EROFS") throw error;
+        readOnly = true;
+        try {
+          await installOutsideSandbox(next, file, target, Boolean(previous));
+          log(`Unidad ${unit} instalada fuera del sandbox con systemd-run`);
+          updated.push(unit);
+          continue;
+        } catch (transientError) {
+          log(`AVISO: systemd-run no pudo instalar ${unit}: ${transientError.message}`);
+        }
         log(`AVISO: no se pudo instalar ${unit} (sistema de archivos de solo lectura); instálala una vez con: sudo install -o root -g root -m 0644 /opt/juanos/current/infra/systemd/${file} /etc/systemd/system/${unit} && sudo systemctl daemon-reload`);
         continue;
       }
@@ -298,7 +367,8 @@ async function update(value, deploymentId) {
   const units = await installReleaseUnits(release, [
     [value.apiUnit, "juanos-api.service"],
     [value.workerUnit, "juanos-worker.service"]
-  ], { run: (executable, args) => command(executable, args), capture: commandOutput });
+  ], { run: (executable, args) => command(executable, args), capture: commandOutput, deploymentId,
+    stagingDirectory: path.join(installRoot, `.units-staging-${deploymentId.slice(0, 8).toLowerCase()}`) });
   const current = path.join(installRoot, "current");
   const next = path.join(installRoot, ".current-next");
   fs.rmSync(next, { force: true });

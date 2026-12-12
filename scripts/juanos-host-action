@@ -951,7 +951,10 @@ function systemdExecStart(project, start, executables) {
   return [resolved, ...args].map((token) => token.replaceAll("%", "%%")).join(" ");
 }
 
-export function renderSystemdUnit({ slug, workingDirectory, environmentFile, execStart }) {
+export function renderSystemdUnit({ slug, workingDirectory, environmentFile, execStart, port = null }) {
+  if (port !== null && port !== undefined && (!Number.isInteger(port) || port < 1024 || port > 65535)) {
+    reject("Puerto no válido para la unidad systemd");
+  }
   return [
     UNIT_MARKER,
     "# Generado al autorizar el despliegue; JuanOS lo reescribe en cada autorización.",
@@ -965,6 +968,8 @@ export function renderSystemdUnit({ slug, workingDirectory, environmentFile, exe
     `User=${UNIT_USER}`,
     `Group=${UNIT_USER}`,
     `WorkingDirectory=${workingDirectory}`,
+    // EnvironmentFile values override Environment=, so the app's env file can change PORT.
+    ...(Number.isInteger(port) ? [`Environment=PORT=${port}`] : []),
     ...(environmentFile ? [`EnvironmentFile=${environmentFile}`] : []),
     `ExecStart=${execStart}`,
     "Restart=on-failure",
@@ -1341,7 +1346,7 @@ export function buildDeploymentAuthorization(existingEntry, spec, context = {}) 
         envCopy = { relative: generate.environmentFile, destination: environmentFile };
       }
       const execStart = systemdExecStart(project, generate.start, context.executables);
-      const content = renderSystemdUnit({ slug, workingDirectory, environmentFile, execStart });
+      const content = renderSystemdUnit({ slug, workingDirectory, environmentFile, execStart, port: spec.port ?? null });
       const unitPath = path.join(roots.systemdRoot, service);
       let existing = null;
       try {

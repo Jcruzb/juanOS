@@ -5,6 +5,7 @@ import { requireCsrf } from "./auth.js";
 import { runGit } from "./git.js";
 import { deploymentAuthorizationView, generatedServiceName } from "./deployment-authorization.js";
 import { z } from "zod";
+import { inspectRepository } from "./repository-inspection.js";
 
 const selectProject = `SELECT p.id, p.name, p.slug, p.local_path AS "localPath",
   p.repository_url AS "repositoryUrl", p.default_branch AS "defaultBranch",
@@ -331,6 +332,31 @@ export async function updateProjectConfiguration(db, applicationId, payload, req
 
 export function createProjectsRouter({ express, db, config }) {
   const router = express.Router();
+
+  // Alta rápida: reads the repository (nothing is executed) and recommends a
+  // configuration. Declared first so no parameter route captures "/inspect".
+  router.post("/inspect", requireCsrf, async (request, response, next) => {
+    try {
+      const input = z.object({ repositoryUrl: z.string().trim().min(1).max(500) }).strict().parse(request.body);
+      const result = await inspectRepository({ repositoryUrl: input.repositoryUrl, config, db });
+      await writeAudit(db, request, {
+        action: "repository.inspected",
+        resourceType: "repository",
+        resourceId: null,
+        metadata: { repositoryUrl: result.repositoryUrl, defaultBranch: result.defaultBranch }
+      });
+      response.json(result);
+    } catch (error) {
+      // Failed inspections are audited too (code only; never git output).
+      await writeAudit(db, request, {
+        action: "repository.inspection_failed",
+        resourceType: "repository",
+        resourceId: null,
+        metadata: { code: error?.name === "ZodError" ? "VALIDATION_ERROR" : String(error?.code || "INTERNAL_ERROR").slice(0, 64) }
+      }).catch(() => {});
+      next(error);
+    }
+  });
 
   router.patch("/:projectId/configuration", requireCsrf, async (request, response, next) => {
     try {

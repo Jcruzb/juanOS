@@ -1,17 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { runGit } from "./git.js";
+import { repositoryIdentity } from "./repository-identity.js";
 import { assertNormalizedApplication, deploymentConfigurationHash, deploymentPlanHash, assertSafeDeploymentPlan } from "./deployment-plan.js";
 
 const codeOperations = new Set(["deploy", "update", "repair"]);
 const shaPattern = /^[a-f0-9]{40}$/;
 function conflict(code, message) { return Object.assign(new Error(message), { code, status: 409 }); }
-function repositoryIdentity(value) {
-  const normalized = String(value || "").replace(/^git@([^:]+):/, "ssh://git@$1/");
-  try { const url = new URL(normalized); return `${url.hostname.toLowerCase()}${url.pathname.replace(/\/?(?:\.git)?$/, "")}`; }
-  catch { return normalized.replace(/\/?(?:\.git)?$/, ""); }
-}
-
 export async function inspectDeploymentRepository(application, { operation = "", refreshTarget = false } = {}) {
   const { localPath, defaultBranch, repositoryUrl } = application;
   const repositoryExists = await fs.stat(path.join(localPath, ".git")).then(() => true, () => false);

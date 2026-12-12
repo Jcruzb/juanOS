@@ -5,7 +5,7 @@ Guía para agentes que trabajan en este repositorio.
 ## Qué es
 
 JuanOS es el panel privado y mobile-first de Juan Carlos para administrar y desplegar
-aplicaciones en su VPS (`juanos.juancarloscruz.tech`). Producción ejecuta la rama `main`.
+aplicaciones en su VPS (`juanos.juancarloscruz.tech`). Producción ejecuta la rama `main`; no se usan otras ramas.
 
 - `apps/api`: Express + PostgreSQL. API (contenedor) y worker de despliegues (systemd en el host,
   usuario `webterminal`).
@@ -14,8 +14,10 @@ aplicaciones en su VPS (`juanos.juancarloscruz.tech`). Producción ejecuta la ra
 - `scripts/juanos-host-action`: helper root que ejecuta solo acciones enumeradas según
   `/etc/juanos/host-policy.json`. `scripts/juanos-self-update`: autoactualización de JuanOS.
 - `infra/`: unidades systemd, Nginx, sudoers y ejemplos de política.
-- `docs/`: arquitectura, seguridad, despliegue, [alta automática](docs/alta-automatica.md) y el
-  registro de la reparación de noviembre de 2026.
+- `docs/`: arquitectura, seguridad, despliegue, [alta automática y alta rápida](docs/alta-automatica.md)
+  y el registro de la reparación de noviembre de 2026.
+- Alta rápida: `apps/api/src/repository-inspection.js` (análisis del repositorio sin ejecutar nada) y
+  `apps/web/src/QuickSetup.jsx` / `quickSetup.js` (pantalla única con recomendaciones).
 
 ## Forma de trabajar
 

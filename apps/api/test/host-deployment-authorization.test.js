@@ -15,6 +15,7 @@ import {
   copyProjectEnvFile,
   decodeDeploymentSpec,
   readProjectEnvFile,
+  renderSystemdUnit,
   refuseObservationMutation,
   sameDirectory
 } from "../../../scripts/juanos-host-action";
@@ -793,4 +794,20 @@ test("apiPort may target another app but never a reserved port", (t) => {
   }
   const created = buildDeploymentAuthorization(undefined, spec(8001), context({ applications })).entry;
   assert.throws(() => buildDeploymentAuthorization(created, spec(8743), context({ applications })), /reservado por juanos/);
+});
+
+test("generated units set PORT from the spec, before the env file, only as a plain integer", (t) => {
+  const { project, context } = fixture(t);
+  fs.writeFileSync(path.join(project, ".env"), "A=1\n");
+  const withPort = buildDeploymentAuthorization(undefined, systemdSpec(project, ["node", "server.js"], { environmentFile: ".env" }), context()).unit.content;
+  assert.match(withPort, /^Environment=PORT=8101$/m);
+  const lines = withPort.split("\n");
+  assert.ok(lines.indexOf("Environment=PORT=8101") < lines.findIndex((line) => line.startsWith("EnvironmentFile=")));
+  const noPort = buildDeploymentAuthorization(undefined, { ...systemdSpec(project), port: null, nginx: null, ssl: false, domains: [] }, context()).unit.content;
+  assert.doesNotMatch(noPort, /^Environment=/m);
+  // The value can only be a validated integer.
+  for (const port of ["8101\nExecStartPre=/bin/sh", "8101", 8101.5, 80, 70000]) {
+    assert.throws(() => buildDeploymentAuthorization(undefined, { ...systemdSpec(project), port }, context()), /puerto válido/, JSON.stringify(port));
+    assert.throws(() => renderSystemdUnit({ slug: "miapp", workingDirectory: project, execStart: "/usr/bin/node x.js", port }), /Puerto no válido/, JSON.stringify(port));
+  }
 });
