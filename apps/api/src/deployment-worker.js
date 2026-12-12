@@ -10,6 +10,7 @@ import { validatePrivilegedHelper } from "./deploy-script.js";
 import { runHostAction } from "./host-operations.js";
 import { parseCertbotDryRun } from "./certificates.js";
 import { deploymentAuthorizationHash, encodeAuthorizationSpec } from "./deployment-authorization.js";
+import { isRecoverySnapshotEvidence, isRecoveryVerifyEvidence } from "./recovery-evidence.js";
 
 const MAX_STREAM_BYTES = 1_000_000;
 const MAX_SUMMARY_BYTES = 20_000;
@@ -527,7 +528,7 @@ export async function executePlanStep({ db, config, deployment, step, publish })
         publish
       );
       const metadata = parseLastJsonLine(result.stdout);
-      if (!metadata?.path || !/^[a-f0-9]{64}$/i.test(metadata.checksum || "") || !(Number(metadata.size) > 0)) throw Object.assign(new Error("El backup no devolvió evidencia verificable."), { code: "DATABASE_BACKUP_UNVERIFIED" });
+      if (!isRecoverySnapshotEvidence(metadata)) throw Object.assign(new Error("El backup no devolvió evidencia verificable."), { code: "DATABASE_BACKUP_UNVERIFIED" });
       await db.query(
         `UPDATE recovery_snapshots SET status = 'available', remote_provider = $2,
          remote_path = $3, local_path = $4, checksum = $5, size = $6,
@@ -569,7 +570,7 @@ export async function executePlanStep({ db, config, deployment, step, publish })
         publish
       );
       const metadata = parseLastJsonLine(result.stdout);
-      if (!metadata?.path || !/^[a-f0-9]{64}$/i.test(metadata.checksum || "") || !(Number(metadata.size) > 0)) throw Object.assign(new Error("El backup no devolvió evidencia verificable."), { code: "DATABASE_BACKUP_UNVERIFIED" });
+      if (!isRecoveryVerifyEvidence(metadata)) throw Object.assign(new Error("El backup no devolvió evidencia verificable."), { code: "DATABASE_BACKUP_UNVERIFIED" });
       await db.query(
         `UPDATE recovery_snapshots SET status = 'verified', verification_status = 'valid',
          verified_at = $2, verification_error = NULL, manifest = $3::jsonb WHERE id = $1`,
