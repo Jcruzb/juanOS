@@ -6,8 +6,10 @@ for (const strategy of ["docker", "docker_compose"]) {
   test(`${strategy} publishes nginx and SSL before checking health`, () => {
     const application = {
       id: "00000000-0000-4000-8000-000000000001", slug: "juandb", strategy,
-      defaultBranch: "main", applicationType: "fullstack", repositoryExists: false,
-      targetCommit: "b".repeat(40),
+      // New Docker/Compose applications are not registered automatically,
+      // so the publication steps are checked on an existing checkout.
+      defaultBranch: "main", applicationType: "fullstack", repositoryExists: true,
+      currentCommit: "a".repeat(40), currentBranch: "main", targetCommit: "b".repeat(40),
       strategyConfig: { composeFile: "compose.yml", port: 8743, nginx: { enabled: true }, ssl: { activate: true, domain: "juandb.example.com" } },
       healthCheck: { url: "https://juandb.example.com/health" }
     };
@@ -41,7 +43,8 @@ for (const operation of ["update", "repair"]) {
     assert.equal(application.strategyConfig.port, 8743);
     assert.ok(steps.some(s => s.action === "health_check"));
     assert.ok(buildDeploymentPlan(application, "deploy").plan.steps.some(s => s.action === "port_check"));
+    // A missing checkout would be a new Compose application: refused with a clear 409.
     application.repositoryExists = false;
-    assert.ok(buildDeploymentPlan(application, operation).plan.steps.some(s => s.action === "port_check"));
+    assert.throws(() => buildDeploymentPlan(application, operation), { code: "APPLICATION_CONFIGURATION_REQUIRED" });
   });
 }

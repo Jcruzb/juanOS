@@ -1,4 +1,5 @@
 import ProjectConfiguration from "./ProjectConfiguration.jsx";
+import { deploymentAuthorizationState, hostAuthorizationSummary } from "./projectConfiguration.js";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -550,6 +551,25 @@ function GitControls({ projectId, gitQuery, onRefresh }) {
   </div>;
 }
 
+function HostAuthorizationStep({ spec }) {
+  const rows = hostAuthorizationSummary(spec);
+  return <div className="plan-authorization">
+    <p><ShieldCheck size={14} /> JuanOS registrará estos permisos en el servidor; no hace falta la consola.</p>
+    {rows.length > 0 ? <dl>{rows.map((row) => <div key={row.key}><dt>{row.label}</dt><dd>{row.value}{row.note && <small>{row.note}</small>}</dd></div>)}</dl> : <p className="muted-copy">El plan no detalla los permisos de esta aplicación.</p>}
+  </div>;
+}
+
+function DeploymentAuthorizationCard({ authorization }) {
+  const state = deploymentAuthorizationState(authorization);
+  if (!state) return null;
+  return <article className={`authorization-status ${state.tone}`}>
+    <h3>Permisos del servidor</h3>
+    <p className="authorization-title">{state.tone === "error" ? <AlertTriangle size={16} /> : state.tone === "ok" ? <ShieldCheck size={16} /> : <Clock3 size={16} />}<strong>{state.title}</strong></p>
+    <p>{state.detail}</p>
+    {state.hint && <p className="authorization-hint">{state.hint}</p>}
+  </article>;
+}
+
 function DeploymentsView({ projects, initialProjectId = "", initialOperation = "update" }) {
   const queryClient = useQueryClient();
   const [selectedProjectId, setSelectedProjectId] = useState("");
@@ -620,7 +640,7 @@ function DeploymentsView({ projects, initialProjectId = "", initialOperation = "
         </section>
         {pendingPlan.plan.isJuanOS && <p className="self-warning"><ShieldCheck size={16} /> JuanOS creará recovery antes de preparar su actualización.</p>}
         {pendingPlan.plan.warnings.map((warning) => <p className="warning-box" key={warning.code}><AlertTriangle size={15} /> {warning.message}</p>)}
-        <ol>{pendingPlan.plan.steps.map((step) => <li key={step.stepKey}><span>{pendingPlan.plan.steps.indexOf(step) + 1}</span><div><strong>{step.name}</strong><small>{step.action}{step.requiresSudo ? " · requiere privilegios limitados" : ""}</small></div></li>)}</ol>
+        <ol>{pendingPlan.plan.steps.map((step) => <li key={step.stepKey} className={step.action === "host_authorize" ? "plan-step-authorize" : undefined}><span>{pendingPlan.plan.steps.indexOf(step) + 1}</span><div><strong>{step.name}</strong><small>{step.action === "host_authorize" ? "Registro de permisos en el servidor" : step.action}{step.requiresSudo ? " · requiere privilegios limitados" : ""}</small>{step.action === "host_authorize" && <HostAuthorizationStep spec={step.input?.spec} />}</div></li>)}</ol>
         {(confirmPlan.error || cancelPlan.error) && <p className="form-error">{(confirmPlan.error || cancelPlan.error).message}</p>}
         <div className="plan-actions"><button disabled={cancelPlan.isPending || confirmPlan.isPending} onClick={() => cancelPlan.mutate()}>{cancelPlan.isPending ? "Cancelando…" : "Cancelar"}</button><button className="primary-button small" disabled={confirmPlan.isPending || cancelPlan.isPending} onClick={() => confirmPlan.mutate()}>{confirmPlan.isPending ? "Encolando…" : "Confirmar y ejecutar"}</button></div>
       </section>}
@@ -875,6 +895,7 @@ function ApplicationDetail({ projectId, projects, initialTab, initialOperation, 
     {tab === "summary" && <div className="detail-summary">
       <article><h3>Estado</h3><dl><div><dt>Proceso</dt><dd>{application.processStatus || "no comprobado"}</dd></div><div><dt>HTTP</dt><dd>{application.httpHealthStatus || "no comprobado"}</dd></div><div><dt>Funcional</dt><dd>{application.functionalHealthStatus || "no comprobado"}</dd></div><div><dt>Último deploy</dt><dd>{application.lastDeploymentStatus || "sin despliegues"}</dd></div></dl></article>
       <article><h3>Commits</h3><dl><div><dt>Repositorio</dt><dd><code>{application.repositoryCommitSha?.slice(0, 12) || "—"}</code></dd></div><div><dt>Desplegado</dt><dd><code>{application.deployedCommitSha?.slice(0, 12) || "no registrado"}</code></dd></div><div><dt>Remoto</dt><dd><code>{application.lastRemoteCommitSha?.slice(0, 12) || "no inspeccionado"}</code></dd></div></dl></article>
+      {!application.isJuanOS && <DeploymentAuthorizationCard authorization={application.deploymentAuthorization} />}
       <article className="state-comparison"><h3>Configurado vs observado</h3><div><section><small>Esperado</small><pre>{JSON.stringify(application.expectedState || {}, null, 2)}</pre></section><section><small>Observado</small><pre>{JSON.stringify(application.observedState || {}, null, 2)}</pre></section></div><p>JuanOS no sobrescribe cambios manuales sin confirmación.</p><div className="state-actions"><button onClick={() => acceptObserved.mutate()}>Sincronizar desde observado</button><button onClick={() => onTabChange("deployments")}>Restaurar con plan repair</button><button onClick={() => ignoreObserved.mutate()}>Ignorar 1 hora</button></div>{(acceptObserved.error || ignoreObserved.error) && <p className="form-error">{(acceptObserved.error || ignoreObserved.error).message}</p>}</article>
       {(detail.data.alerts || []).length > 0 && <article><h3>Necesita atención</h3>{detail.data.alerts.map((alert) => <p className={`alert-line ${alert.severity}`} key={alert.id}><AlertTriangle size={15} /> <span><strong>{alert.title}</strong><small>{alert.detail}</small></span></p>)}</article>}
     </div>}

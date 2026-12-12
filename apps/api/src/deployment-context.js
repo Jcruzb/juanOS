@@ -62,7 +62,8 @@ export async function applicationForPlan(db, id, { operation = "", refreshTarget
       hc.response_match AS "healthResponseMatch",
       ad.hostname AS domain,
       rs.id AS "recoverySnapshotId", rs.remote_path AS "recoveryRemotePath",
-      rs.checksum AS "recoveryChecksum"
+      rs.checksum AS "recoveryChecksum",
+      hda.status AS "deploymentAuthorizationStatus", hda.spec_hash AS "deploymentAuthorizationSpecHash"
      FROM projects p
      LEFT JOIN deployment_strategies ds ON ds.application_id = p.id
      LEFT JOIN LATERAL (
@@ -77,6 +78,7 @@ export async function applicationForPlan(db, id, { operation = "", refreshTarget
        WHERE status IN ('available', 'verified')
        ORDER BY created_at DESC LIMIT 1
      ) rs ON true
+     LEFT JOIN host_deployment_authorizations hda ON hda.application_id = p.id
      WHERE p.id = $1 AND p.is_active = true`,
     [id]
   );
@@ -94,6 +96,12 @@ export async function applicationForPlan(db, id, { operation = "", refreshTarget
       timeoutMs: row.healthTimeoutMs,
       retries: row.healthRetries,
       responseMatch: row.healthResponseMatch
+    } : null,
+    // Only decides whether the plan needs a host-authorize step; it is not part
+    // of the configuration hash, so granting it mid-deployment does not stale the plan.
+    deploymentAuthorization: row.deploymentAuthorizationStatus ? {
+      status: row.deploymentAuthorizationStatus,
+      specHash: row.deploymentAuthorizationSpecHash
     } : null,
     recoverySnapshot: row.recoverySnapshotId ? {
       id: row.recoverySnapshotId,

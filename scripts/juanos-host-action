@@ -148,7 +148,11 @@ function command(executable, args, options = {}) {
     child.on("error", reject);
     child.on("close", (exitCode) => {
       if (exitCode === 0) resolve({ stdout, stderr });
-      else reject(new Error(`${executable} terminó con código ${exitCode}${stderr ? `: ${stderr}` : ""}`));
+      else {
+        const error = new Error(`${executable} terminó con código ${exitCode}${stderr ? `: ${stderr}` : ""}`);
+        error.exitCode = exitCode;
+        reject(error);
+      }
     });
   });
 }
@@ -207,14 +211,14 @@ function nginxLocations(app) {
   }` : "";
   const exactRoutes = (nginx.exactRoutes || []).map((route) => {
     if (!/^\/[a-z0-9/_-]+$/.test(route.path || "") || route.path.includes("//")) {
-      fail("Ruta exacta Nginx no v�lida");
+      fail("Ruta exacta Nginx no válida");
     }
     const upstream = safePort(route.upstreamPort);
     const body = route.maxBodyMiB ?? 1;
     const timeout = route.readTimeoutSeconds ?? 60;
     if (!Number.isInteger(body) || body < 1 || body > 128 ||
         !Number.isInteger(timeout) || timeout < 1 || timeout > 300) {
-      fail("L�mites de ruta Nginx no v�lidos");
+      fail("Límites de ruta Nginx no válidos");
     }
     return `
   location = ${route.path} {
@@ -275,7 +279,8 @@ ${contentSecurityPolicy}
 ${locations}
 }
 ` : "";
-  const content = `server {
+  const marker = isJuanosControlled(app, "nginx") ? `${UNIT_MARKER}\n` : "";
+  const content = `${marker}server {
   listen 80;
   listen [::]:80;
   server_name ${domain};
@@ -287,6 +292,19 @@ ${httpBehavior}
 ${tlsServer}`;
   const available = `/etc/nginx/sites-available/${siteName}`;
   const enabled = `/etc/nginx/sites-enabled/${siteName}`;
+  if (marker) {
+    let existing = null;
+    try {
+      const stat = fs.lstatSync(available);
+      if (stat.isSymbolicLink() || !stat.isFile()) fail("El sitio Nginx existente no es un archivo regular");
+      existing = fs.readFileSync(available, "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (existing !== null && !existing.split("\n").some((line) => line.trim() === UNIT_MARKER)) {
+      fail("El sitio Nginx existente no lo gestiona JuanOS; no se sobrescribe");
+    }
+  }
   const temporary = `${available}.juanos-next`;
   fs.writeFileSync(temporary, content, { mode: 0o644 });
   fs.renameSync(temporary, available);
@@ -335,6 +353,7 @@ export function assertStaticDeploymentTarget(app) {
 }
 
 async function runAction(action, values, app) {
+  const slug = values.application;
   const projectPath = realDirectory(app.projectPath, "projectPath");
   app.projectPath = projectPath;
   if (Array.isArray(app.allowedActions) && !app.allowedActions.includes(action)) {
@@ -368,8 +387,13 @@ async function runAction(action, values, app) {
     return;
   }
   if (action === "systemd-restart") {
+    if (refuseObservationMutation(app, "systemd")) fail("El servicio systemd está autorizado solo para observabilidad");
     const service = safeConfiguredName(values.service, app.systemd?.service, "Servicio systemd");
     await assertSystemdDeploymentTarget(app);
+    if (isJuanosControlled(app, "systemd") && app.systemd?.environmentFile) {
+      // Refresh the root-owned copy the generated unit reads.
+      copyProjectEnvFile(projectPath, app.systemd.environmentFile, path.join(DEFAULT_ROOTS.envRoot, `${slug}.env`));
+    }
     await command("systemctl", ["restart", service]);
     await command("systemctl", ["is-active", service]);
     return;
@@ -394,6 +418,7 @@ async function runAction(action, values, app) {
       "build", "--file", dockerfile,
       "--label", `tech.juancarloscruz.juanos.commit=${commit}`,
       "--label", `tech.juancarloscruz.juanos.deployment=${values.deployment}`,
+      "--label", `${APPLICATION_LABEL}=${slug}`,
       "--tag", `${image}:${commit}`, "--tag", `${image}:latest`, "."
     ], { cwd: projectPath });
     return;
@@ -407,7 +432,8 @@ async function runAction(action, values, app) {
     const args = [
       "run", "-d", "--restart", "unless-stopped", "--name", container,
       "--label", `tech.juancarloscruz.juanos.commit=${commit}`,
-      "--label", `tech.juancarloscruz.juanos.deployment=${values.deployment}`
+      "--label", `tech.juancarloscruz.juanos.deployment=${values.deployment}`,
+      "--label", `${APPLICATION_LABEL}=${slug}`
     ];
     if (app.docker?.envFile) args.push("--env-file", safeRelativeFile(projectPath, app.docker.envFile, "envFile"));
     for (const mapping of app.docker?.ports || []) args.push("-p", String(mapping));
@@ -422,6 +448,14 @@ async function runAction(action, values, app) {
     return;
   }
   if (action.startsWith("compose-")) {
+    // Sections added by authorize-observability: never parse the project's
+    // compose file as root. Status/logs come from the containers' labels.
+    const route = composeRoute(app, action);
+    if (route === "labels") {
+      await composeObservability(action, app, values);
+      return;
+    }
+    if (route === "refuse") fail("Compose está autorizado solo para observabilidad");
     const composeFile = composeTarget(app, values);
     const base = ["compose", "--file", composeFile];
     if (app.compose?.envFile) {
@@ -589,38 +623,903 @@ async function runAction(action, values, app) {
   fail(`Acción host no soportada: ${action}`);
 }
 
-async function authorizeObservability(values, policy) {
+// ---------------------------------------------------------------------------
+// Shared limits for entries that JuanOS registered itself. Anyone who can run
+// as webterminal can call this helper with any arguments, so whatever comes
+// from the spec or from the project checkout is treated as hostile.
+// ---------------------------------------------------------------------------
+
+const UNIT_MARKER = "# Managed by JuanOS";
+const UNIT_USER = "webterminal";
+const SAFE_HOSTNAME_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const SAFE_START_ARGUMENT = /^[A-Za-z0-9_./:=,@+%-]+$/;
+// Absolute paths that end up in unit files or policy: no spaces, quotes or newlines.
+const SAFE_ABSOLUTE_PATH = /^\/[A-Za-z0-9_./@+-]*$/;
+const SIMPLE_EXECUTABLES = new Set(["node", "npm", "npx", "python3", "gunicorn", "uvicorn"]);
+const DEPLOYMENT_STRATEGIES = new Set(["static_nginx", "pm2", "systemd", "docker", "docker_compose"]);
+const RESERVED_SLUGS = new Set(["certbot", "html", "juanos", "default"]);
+const DEFAULT_RESERVED_PORTS = [4000, 5173, 5432, 5433, 6379, 27017, 22, 80, 443];
+const ENV_FILE_MAX_BYTES = 256 * 1024;
+const APPLICATION_LABEL = "tech.juancarloscruz.juanos.application";
+const OBSERVATION_ONLY_REFUSED = "Esta aplicación importada tiene permisos solo de observación. Revisa su entrada en la política del servidor antes de desplegarla desde JuanOS.";
+const STRATEGY_MISMATCH_REFUSED = "La entrada de esta aplicación en la política del servidor no corresponde a la estrategia elegida; revísala antes de desplegar.";
+const OBSERVATION_ACTIONS = new Set(["systemd-logs", "systemd-status", "compose-logs", "compose-status"]);
+// Section a hand-written entry must already have for each strategy (pm2 needs none).
+const STRATEGY_SECTION = { static_nginx: "static", systemd: "systemd", docker: "docker", docker_compose: "compose" };
+const CONTAINER_AUTOREGISTRATION_REFUSED = "El alta automática admite web estática, PM2 y systemd. Las apps Docker o Compose nuevas necesitan una entrada revisada en la política del servidor.";
+const SPEC_KEYS = new Set([
+  "version", "slug", "projectPath", "strategy", "domains", "nginx", "ssl", "static",
+  "docker", "compose", "systemd", "port"
+]);
+const BASE_ACTIONS = ["preflight", "port-check", "port-listening"];
+const STRATEGY_ACTIONS = {
+  static_nginx: [],
+  pm2: [],
+  systemd: ["systemd-restart", "systemd-status", "systemd-logs"],
+  docker: ["docker-build", "docker-recreate", "docker-status"],
+  docker_compose: ["compose-pull", "compose-build", "compose-up", "compose-restart", "compose-status", "compose-logs"]
+};
+const STATIC_ACTIONS = ["publish-static", "rollback-release"];
+const NGINX_ACTIONS = ["nginx-configure", "nginx-test-reload", "nginx-logs"];
+const SSL_ACTIONS = ["certbot-issue", "certbot-dry-run", "certbot-certificates"];
+
+export const DEFAULT_ROOTS = Object.freeze({
+  projectsRoot: PROJECTS_ROOT,
+  wwwRoot: "/var/www",
+  systemdRoot: "/etc/systemd/system",
+  envRoot: "/etc/juanos/env",
+  composeRoot: "/etc/juanos/compose",
+  nginxAvailableRoot: "/etc/nginx/sites-available",
+  nginxEnabledRoot: "/etc/nginx/sites-enabled"
+});
+
+function rootsFrom(context = {}) {
+  const roots = { ...DEFAULT_ROOTS };
+  for (const key of Object.keys(DEFAULT_ROOTS)) if (context[key]) roots[key] = context[key];
+  return roots;
+}
+
+function reject(message) {
+  const error = new Error(message);
+  error.helperExitCode = 2;
+  throw error;
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function onlyKeys(value, allowed, label) {
+  if (!isPlainObject(value)) reject(`${label} no es un objeto válido`);
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) reject(`${label} contiene un campo no permitido: ${key}`);
+  }
+}
+
+function insideRoot(root, target) {
+  return target === root || target.startsWith(`${root}${path.sep}`);
+}
+
+function pathsOverlap(a, b) {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return insideRoot(left, right) || insideRoot(right, left);
+}
+
+function realOrNull(value) {
+  try { return fs.realpathSync(value); } catch { return null; }
+}
+
+// Same directory by identity (dev+ino), so a bind mount and its source match
+// whichever of the two paths the policy holds.
+export function sameDirectory(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  try {
+    const a = fs.statSync(left);
+    const b = fs.statSync(right);
+    return a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+// Entries registered by authorize-deployment, or sections JuanOS manages in
+// a hand-written entry, get the strict runtime checks. Hand-written sections
+// keep their historical behaviour.
+// Entries written by authorize-observability (current or older versions).
+function observationFlagged(app, section) {
+  return app?.[section]?.observabilityOnly === true || app?.observabilityManaged === true;
+}
+
+// Sections added by the current authorize-observability never mutate. Legacy
+// observabilityManaged entries are limited by their allowedActions list (the
+// old code always wrote [logs, status]); without a list the operator lifted
+// the restriction by hand and the historical behaviour stays.
+export function refuseObservationMutation(app, section) {
+  return app?.[section]?.observabilityOnly === true;
+}
+
+// "labels": status/logs from container labels; "refuse"; "compose": historical path.
+export function composeRoute(app, action) {
+  if (!observationFlagged(app, "compose")) return "compose";
+  if (action === "compose-status" || action === "compose-logs") return "labels";
+  return refuseObservationMutation(app, "compose") ? "refuse" : "compose";
+}
+
+function isObservationEntry(app) {
+  const flagged = app?.observabilityManaged === true ||
+    Object.values(app || {}).some((value) => isPlainObject(value) && value.observabilityOnly === true);
+  return flagged && Array.isArray(app.allowedActions) && app.allowedActions.every((action) => OBSERVATION_ACTIONS.has(action));
+}
+
+export function isJuanosControlled(app, section) {
+  if (app?.juanosCreated === true) return true;
+  return Array.isArray(app?.juanosManaged) &&
+    app.juanosManaged.some((item) => item === section || String(item).startsWith(`${section}.`));
+}
+
+// compose-status / compose-logs for sections added by authorize-observability:
+// read the containers Compose already labelled for this project folder instead
+// of parsing a (webterminal-controlled) compose file as root.
+export async function composeObservability(action, app, values, run = command, options = {}) {
+  const real = fs.realpathSync(app.projectPath);
+  const filters = ["--filter", `label=com.docker.compose.project.working_dir=${real}`];
+  if (app.projectPath !== real) filters.push("--filter", `label=com.docker.compose.project.working_dir=${app.projectPath}`);
+  const service = values["compose-service"];
+  if (service) {
+    const allowed = app.compose?.services || [];
+    if (!allowed.includes(service) || !SAFE_NAME.test(service)) throw new Error("Servicio Compose no autorizado");
+    filters.push("--filter", `label=com.docker.compose.service=${service}`);
+  }
+  if (action === "compose-status") {
+    await run("docker", ["ps", "--all", ...filters, "--format", "json"]);
+    return;
+  }
+  if (action !== "compose-logs") throw new Error("Acción Compose no soportada para observabilidad");
+  const lines = values.lines || "100";
+  if (!SAFE_LINES.has(lines)) throw new Error("Cantidad de líneas no permitida");
+  const follow = values.follow === "true";
+  const listed = await run("docker", ["ps", "--all", ...filters, "--format", "{{.ID}}"], { capture: true });
+  const ids = [...new Set(listed.stdout.split("\n").map((line) => line.trim()).filter((id) => /^[a-f0-9]{12,64}$/.test(id)))];
+  if (!ids.length) {
+    // Nothing to show; never fall back to parsing the compose file as root.
+    (options.stdout || ((text) => process.stdout.write(text)))("No hay contenedores de este proyecto\n");
+    return;
+  }
+  await Promise.all(ids.map((id) => run("docker", ["logs", "--tail", lines, ...(follow ? ["--follow"] : []), id])));
+}
+
+function deploymentPort(value, label, min = 1024) {
+  if (!Number.isInteger(value) || value < min || value > 65535) reject(`${label} no es un puerto válido`);
+  return value;
+}
+
+function deploymentHostname(value) {
+  if (typeof value !== "string" || value.length > 253) reject("Dominio no válido");
+  const domain = value.toLowerCase();
+  const labels = domain.split(".");
+  if (labels.length < 2 || labels.some((label) => !SAFE_HOSTNAME_LABEL.test(label)) || /^[0-9]+$/.test(labels.at(-1))) {
+    reject(`Dominio no válido: ${value}`);
+  }
+  return domain;
+}
+
+// Lexically safe relative path inside the project; when it exists, its real
+// path must stay inside the project too (symlinks cannot escape).
+function projectRelativePath(project, value, label, { mustExist = false, kind } = {}) {
+  if (typeof value !== "string" || !value || value.length > 500 || path.isAbsolute(value) ||
+      value.split(/[\\/]/).includes("..") || !/^[A-Za-z0-9_./@+-]+$/.test(value)) {
+    reject(`${label} no es una ruta relativa válida`);
+  }
+  const target = path.resolve(project, value);
+  if (!insideRoot(project, target)) reject(`${label} sale del proyecto`);
+  let real;
+  try {
+    real = fs.realpathSync(target);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    if (mustExist) reject(`${label} no existe en el proyecto`);
+    return target;
+  }
+  if (!insideRoot(project, real)) reject(`${label} sale del proyecto`);
+  const stat = fs.statSync(real);
+  if (kind === "file" && !stat.isFile()) reject(`${label} no es un archivo`);
+  if (kind === "directory" && !stat.isDirectory()) reject(`${label} no es un directorio`);
+  return real;
+}
+
+function deploymentProjectDirectory(value, projectsRoot) {
+  if (typeof value !== "string" || !path.isAbsolute(value) || !SAFE_ABSOLUTE_PATH.test(value)) {
+    reject("projectPath debe ser una ruta absoluta válida");
+  }
+  let stat;
+  try { stat = fs.lstatSync(value); } catch { reject("projectPath no existe"); }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) reject("projectPath no es un directorio regular");
+  const root = fs.realpathSync(projectsRoot);
+  const project = fs.realpathSync(value);
+  if (project === root || !project.startsWith(`${root}${path.sep}`)) reject("projectPath debe estar dentro de PROJECTS_ROOT");
+  return project;
+}
+
+function otherEntries(applications, slug) {
+  return Object.entries(applications || {}).filter(([name, app]) => name !== slug && isPlainObject(app));
+}
+
+function domainsOwnedByOthers(applications, slug) {
+  const owned = new Map();
+  for (const [name, app] of otherEntries(applications, slug)) {
+    const domains = [...(Array.isArray(app.domains) ? app.domains : []), app.nginx?.domain];
+    for (const domain of domains) {
+      if (typeof domain === "string" && domain) owned.set(domain.toLowerCase(), name);
+    }
+  }
+  return owned;
+}
+
+function serverNameMatches(domain, token) {
+  if (!token || token === "_" || token.startsWith("~")) return false;
+  if (token === domain) return true;
+  if (token.startsWith("*.")) return domain.endsWith(token.slice(1));
+  if (token.startsWith(".")) return domain === token.slice(1) || domain.endsWith(token);
+  return false;
+}
+
+// Domains served by enabled vhosts that are not this application's site.
+function enabledVhostOwner(nginxEnabledRoot, ownSite, domain) {
+  let names;
+  try { names = fs.readdirSync(nginxEnabledRoot); } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  for (const name of names) {
+    if (ownSite && name === ownSite) continue;
+    let content;
+    try { content = fs.readFileSync(path.join(nginxEnabledRoot, name), "utf8"); } catch { continue; }
+    for (const match of content.matchAll(/(?:^|[\s;{])server_name\s+([^;]+);/g)) {
+      const tokens = match[1].trim().toLowerCase().split(/\s+/);
+      if (tokens.some((token) => serverNameMatches(domain, token))) return name;
+    }
+  }
+  return null;
+}
+
+function isJuanOSEntry(name, app) {
+  return name === "juanos" || app?.isJuanOS === true;
+}
+
+// Ports an entry listens on. Proxy targets (apiPort, upstreamPort, exactRoutes)
+// usually point at another application's port and are not ownership.
+function listeningPorts(app) {
+  const ports = [];
+  const add = (value) => { const port = Number(value); if (Number.isInteger(port)) ports.push(port); };
+  add(app.port);
+  for (const mapping of Array.isArray(app.docker?.ports) ? app.docker.ports : []) {
+    const parts = String(mapping).split(":");
+    if (parts.length >= 2) add(parts.at(-2));
+  }
+  if (app.juanosCreated === true && app.nginx?.kind === "proxy") add(app.nginx.webPort);
+  return ports;
+}
+
+// JuanOS's own ports and the system defaults: reserved for JuanOS-created entries.
+function reservedPorts(applications) {
+  const ports = new Map(DEFAULT_RESERVED_PORTS.map((port) => [port, "el sistema"]));
+  for (const [name, app] of Object.entries(applications || {})) {
+    if (!isPlainObject(app) || !isJuanOSEntry(name, app)) continue;
+    const values = [app.port, app.nginx?.webPort, app.nginx?.upstreamPort, app.nginx?.apiPort,
+      ...(Array.isArray(app.nginx?.exactRoutes) ? app.nginx.exactRoutes.map((route) => route?.upstreamPort) : []),
+      ...(Array.isArray(app.reservedPorts) ? app.reservedPorts : []), ...listeningPorts(app)];
+    for (const value of values) if (Number.isInteger(Number(value)) && value !== undefined) ports.set(Number(value), name);
+  }
+  return ports;
+}
+
+function portOwners(applications, slug, includeReserved) {
+  const owners = includeReserved ? reservedPorts(applications) : new Map();
+  for (const [name, app] of otherEntries(applications, slug)) {
+    for (const port of listeningPorts(app)) owners.set(port, name);
+  }
+  return owners;
+}
+
+function systemdExecStart(project, start, executables) {
+  if (!Array.isArray(start) || start.length < 1 || start.length > 41) reject("Línea de arranque no válida");
+  const [executable, ...args] = start;
+  if (args.length > 40) reject("Demasiados argumentos de arranque");
+  for (const argument of args) {
+    if (typeof argument !== "string" || argument.length > 500 || !SAFE_START_ARGUMENT.test(argument)) {
+      reject(`Argumento de arranque no permitido: ${String(argument).slice(0, 60)}`);
+    }
+  }
+  let resolved;
+  if (typeof executable !== "string" || !executable) reject("Ejecutable de arranque no válido");
+  if (executable.includes("/")) {
+    if (path.isAbsolute(executable)) reject("El ejecutable debe estar dentro del proyecto o ser node, npm, npx, python3, gunicorn o uvicorn");
+    resolved = projectRelativePath(project, executable, "Ejecutable de arranque", { mustExist: true, kind: "file" });
+    if ((fs.statSync(resolved).mode & 0o111) === 0) reject("El ejecutable de arranque no tiene permiso de ejecución");
+  } else {
+    if (!SIMPLE_EXECUTABLES.has(executable)) {
+      reject("El ejecutable debe estar dentro del proyecto o ser node, npm, npx, python3, gunicorn o uvicorn");
+    }
+    resolved = executables?.[executable];
+    if (typeof resolved !== "string" || !path.isAbsolute(resolved) || !SAFE_ABSOLUTE_PATH.test(resolved)) {
+      reject(`No se encuentra ${executable} en el servidor`);
+    }
+  }
+  if (!SAFE_ABSOLUTE_PATH.test(resolved)) reject("Ruta de ejecutable no válida");
+  // `%` is a systemd specifier: escape it so arguments are passed literally.
+  return [resolved, ...args].map((token) => token.replaceAll("%", "%%")).join(" ");
+}
+
+export function renderSystemdUnit({ slug, workingDirectory, environmentFile, execStart }) {
+  return [
+    UNIT_MARKER,
+    "# Generado al autorizar el despliegue; JuanOS lo reescribe en cada autorización.",
+    "[Unit]",
+    `Description=JuanOS ${slug}`,
+    "After=network-online.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    `User=${UNIT_USER}`,
+    `Group=${UNIT_USER}`,
+    `WorkingDirectory=${workingDirectory}`,
+    ...(environmentFile ? [`EnvironmentFile=${environmentFile}`] : []),
+    `ExecStart=${execStart}`,
+    "Restart=on-failure",
+    "RestartSec=5",
+    "NoNewPrivileges=yes",
+    "PrivateTmp=yes",
+    "ProtectSystem=full",
+    "ProtectHome=yes",
+    "",
+    "[Install]",
+    "WantedBy=multi-user.target",
+    ""
+  ].join("\n");
+}
+
+export function decodeDeploymentSpec(encoded) {
+  if (typeof encoded !== "string" || !encoded || encoded.length > 16000 || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+    reject("Spec de autorización no válida");
+  }
+  let spec;
+  try {
+    spec = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+  } catch {
+    reject("Spec de autorización no es JSON válido");
+  }
+  return spec;
+}
+
+// ---------------------------------------------------------------------------
+// Project files read as root (env files): open without following symlinks,
+// check the opened inode, never a path that can change under us.
+// ---------------------------------------------------------------------------
+
+export function webterminalUid(passwdPath = "/etc/passwd") {
+  const line = fs.readFileSync(passwdPath, "utf8").split("\n").find((item) => item.startsWith(`${UNIT_USER}:`));
+  const uid = Number(line?.split(":")[2]);
+  if (!Number.isInteger(uid) || uid === 0) throw new Error("No existe el usuario webterminal");
+  return uid;
+}
+
+export function readProjectEnvFile(project, relative, ownerUid) {
+  const lexical = projectRelativePath(project, relative, "Archivo de entorno");
+  let descriptor;
+  try {
+    descriptor = fs.openSync(lexical, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === "ELOOP") reject("El archivo de entorno no puede ser un enlace simbólico");
+    if (error.code === "ENOENT") reject("El archivo de entorno no existe");
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile()) reject("El archivo de entorno no es un archivo regular");
+    const real = fs.realpathSync(`/proc/self/fd/${descriptor}`);
+    if (!insideRoot(project, real)) reject("El archivo de entorno sale del proyecto");
+    if (stat.uid === 0 || stat.uid !== ownerUid) reject("El archivo de entorno debe pertenecer a webterminal");
+    if (stat.nlink > 1) reject("El archivo de entorno no puede tener enlaces duros");
+    if (stat.size > ENV_FILE_MAX_BYTES) reject("El archivo de entorno supera 256 KiB");
+    const buffer = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const read = fs.readSync(descriptor, buffer, offset, buffer.length - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    const text = buffer.subarray(0, offset).toString("utf8");
+    const entries = [];
+    text.split("\n").forEach((line, index) => {
+      if (!line.trim() || /^\s*#/.test(line)) return;
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)=([^\0\r]*)$/.exec(line);
+      if (!match) reject(`El archivo de entorno solo admite líneas CLAVE=VALOR (línea ${index + 1})`);
+      entries.push([match[1], match[2]]);
+    });
+    return { text, entries };
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function ensureRootDirectory(directory, mode, { chown = fs.chownSync, rootUid = 0 } = {}) {
+  let created = false;
+  try {
+    fs.mkdirSync(directory, { mode });
+    chown(directory, 0, 0);
+    fs.chmodSync(directory, mode);
+    created = true;
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const stat = fs.lstatSync(directory);
+  if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== rootUid || (stat.mode & 0o022)) {
+    reject(`${directory} debe ser un directorio de root no modificable por otros`);
+  }
+  return created;
+}
+
+function writeRootFile(destination, content, mode, { chown = fs.chownSync } = {}) {
+  const temporary = `${destination}.juanos-next`;
+  fs.rmSync(temporary, { force: true });
+  fs.writeFileSync(temporary, content, { mode, flag: "wx" });
+  chown(temporary, 0, 0);
+  fs.chmodSync(temporary, mode);
+  fs.renameSync(temporary, destination);
+}
+
+export function copyProjectEnvFile(project, relative, destination, options = {}) {
+  const { text } = readProjectEnvFile(project, relative, options.ownerUid ?? webterminalUid());
+  ensureRootDirectory(path.dirname(destination), 0o700, options);
+  writeRootFile(destination, text, 0o600, options);
+  return destination;
+}
+
+// ---------------------------------------------------------------------------
+// authorize-deployment: validation + merge (pure, read-only filesystem access)
+// ---------------------------------------------------------------------------
+
+/**
+ * existingEntry: current policy entry for the slug (or undefined); never mutated.
+ * context: {
+ *   projectPath  (the --project-path argument, required), slug,
+ *   applications (policy.applications),
+ *   projectsRoot, wwwRoot, systemdRoot, envRoot, nginxAvailableRoot, nginxEnabledRoot (default DEFAULT_ROOTS),
+ *   executables  ({ node: "/usr/bin/node", ... } resolved with `which`),
+ *   rootUid (tests only; default 0)
+ * }
+ * Returns { entry, createDirectories, unit, envCopy, preserved, unchanged }.
+ * An existing entry without juanosCreated is returned untouched (unchanged: true).
+ * New docker/docker_compose applications are refused.
+ */
+export function buildDeploymentAuthorization(existingEntry, spec, context = {}) {
+  const roots = rootsFrom(context);
+  const rootUid = context.rootUid ?? 0;
+
+  if (!isPlainObject(spec)) reject("Spec de autorización no válida");
+  for (const key of Object.keys(spec)) if (!SPEC_KEYS.has(key)) reject(`Spec contiene un campo no permitido: ${key}`);
+  if (spec.version !== 1) reject("Versión de spec no soportada");
+  const slug = spec.slug;
+  if (typeof slug !== "string" || !SAFE_SLUG.test(slug)) reject("Slug de aplicación no válido");
+  if (context.slug !== undefined && context.slug !== slug) reject("La spec no corresponde a la aplicación indicada");
+  if (RESERVED_SLUGS.has(slug)) reject(`El nombre ${slug} está reservado`);
+  if (existingEntry !== undefined && !isPlainObject(existingEntry)) reject("Entrada de política existente no válida");
+  if (existingEntry?.isJuanOS) reject("La entrada de JuanOS no se modifica desde aquí");
+  if (spec.projectPath !== context.projectPath) reject("La ruta del proyecto no coincide con la spec");
+  const project = deploymentProjectDirectory(spec.projectPath, roots.projectsRoot);
+  const strategy = spec.strategy;
+  if (!DEPLOYMENT_STRATEGIES.has(strategy)) reject("Estrategia de despliegue no soportada");
+  if (typeof spec.ssl !== "boolean" && spec.ssl !== undefined) reject("ssl debe ser booleano");
+  if (typeof spec.static !== "boolean" && spec.static !== undefined) reject("static debe ser booleano");
+
+  // Existing entries not created by JuanOS (hand-written or from
+  // authorize-observability) are never changed here: they already carry what
+  // their operator authorized, and a missing permission fails later exactly as
+  // before. Only the folder and the strategy are checked.
+  if (existingEntry !== undefined && existingEntry.juanosCreated !== true) {
+    if (!sameDirectory(existingEntry.projectPath, project)) reject("La política ya declara otra carpeta de proyecto para esta aplicación");
+    if (isObservationEntry(existingEntry)) reject(OBSERVATION_ONLY_REFUSED);
+    const section = STRATEGY_SECTION[strategy];
+    if (section && !isPlainObject(existingEntry[section])) reject(STRATEGY_MISMATCH_REFUSED);
+    return { entry: structuredClone(existingEntry), createDirectories: [], unit: null, envCopy: null, preserved: [], unchanged: true };
+  }
+  // Docker and Compose apps are not registered automatically: building as root
+  // from a webterminal-controlled checkout cannot be made safe here.
+  if (strategy === "docker" || strategy === "docker_compose") reject(CONTAINER_AUTOREGISTRATION_REFUSED);
+  const others = otherEntries(context.applications, slug);
+
+  const entry = structuredClone(existingEntry || {});
+  const created = existingEntry === undefined;
+  const original = existingEntry || {};
+  const managed = new Set(Array.isArray(entry.juanosManaged) ? entry.juanosManaged.filter((item) => typeof item === "string") : []);
+  const preserved = [];
+  const read = (object, fieldPath) => fieldPath.split(".").reduce((value, key) => (isPlainObject(value) ? value[key] : undefined), object);
+  // A section (nginx, docker, ...) that already exists with no JuanOS-managed
+  // field belongs to the operator and is kept whole: even adding a field such
+  // as nginx.webPort could change how the existing configuration behaves.
+  const ownSection = (section) => original[section] !== undefined &&
+    ![...managed].some((item) => item === section || item.startsWith(`${section}.`));
+  const keep = (section) => { if (!preserved.includes(section)) preserved.push(section); };
+  // Write a field only when it is absent in the existing entry or JuanOS manages it.
+  const assign = (fieldPath, value) => {
+    const section = fieldPath.split(".")[0];
+    if (fieldPath.includes(".") && ownSection(section)) {
+      if (JSON.stringify(read(original, fieldPath)) !== JSON.stringify(value)) keep(section);
+      return false;
+    }
+    const current = read(original, fieldPath);
+    if (current !== undefined && !managed.has(fieldPath)) {
+      if (JSON.stringify(current) !== JSON.stringify(value)) keep(fieldPath);
+      return false;
+    }
+    const keys = fieldPath.split(".");
+    let target = entry;
+    for (const key of keys.slice(0, -1)) {
+      if (!isPlainObject(target[key])) target[key] = {};
+      target = target[key];
+    }
+    if (value === undefined) {
+      delete target[keys.at(-1)];
+      managed.delete(fieldPath);
+    } else {
+      target[keys.at(-1)] = value;
+      managed.add(fieldPath);
+    }
+    return true;
+  };
+
+  // Project folder: never repointed, never shared with another application.
+  if (original.projectPath !== undefined) {
+    if (!sameDirectory(original.projectPath, project)) reject("La política ya declara otra carpeta de proyecto para esta aplicación");
+  } else {
+    assign("projectPath", project);
+  }
+  for (const [name, app] of others) {
+    if (sameDirectory(app.projectPath, project)) {
+      reject(`La carpeta del proyecto ya pertenece a la aplicación ${name}`);
+    }
+  }
+
+  // Nginx site name: the operator's, or juanos-<slug> for a section JuanOS writes.
+  const siteName = ownSection("nginx") ? original.nginx?.siteName : (original.nginx?.siteName || `juanos-${slug}`);
+
+  // Domains.
+  if (!Array.isArray(spec.domains ?? []) || (spec.domains?.length || 0) > 10) reject("Lista de dominios no válida");
+  const domains = [...new Set((spec.domains || []).map(deploymentHostname))];
+  // Only domains this call writes are checked: an operator-owned `domains`
+  // list is kept as is, and an empty list checks nothing.
+  // A new nginx section also claims the entry's existing domains in its vhost.
+  const writesDomains = domains.length > 0 && !(original.domains !== undefined && !managed.has("domains"));
+  const writesNginx = Boolean(spec.nginx) && !ownSection("nginx");
+  const claimed = writesDomains ? domains
+    : (writesNginx && Array.isArray(original.domains) ? original.domains.map((item) => String(item).toLowerCase()) : []);
+  const owners = domainsOwnedByOthers(context.applications, slug);
+  for (const domain of claimed) {
+    if (owners.has(domain)) reject(`El dominio ${domain} ya pertenece a la aplicación ${owners.get(domain)}`);
+    const vhost = enabledVhostOwner(roots.nginxEnabledRoot, siteName, domain);
+    if (vhost) reject(`El dominio ${domain} ya lo sirve el sitio Nginx ${vhost}`);
+  }
+  if ((spec.nginx || spec.ssl) && !domains.length) reject("Nginx y HTTPS necesitan un dominio");
+  if (domains.length) assign("domains", domains);
+
+  // Ports used by other applications or reserved by the system.
+  // Only new or JuanOS-created entries reach this point: reserved ports always apply.
+  const takenPorts = portOwners(context.applications, slug, true);
+  const checkPort = (value, label, min = 1024) => {
+    deploymentPort(value, label, min);
+    if (takenPorts.has(value)) reject(`El puerto ${value} ya lo usa ${takenPorts.get(value)}`);
+    return value;
+  };
+  if (spec.port !== null && spec.port !== undefined) {
+    checkPort(spec.port, "port");
+    assign("port", spec.port);
+  }
+
+  // Static publication.
+  const createDirectories = [];
+  if (spec.static) {
+    if (!path.isAbsolute(roots.wwwRoot)) reject("wwwRoot no válido");
+    const base = path.join(roots.wwwRoot, slug);
+    const releaseRoot = path.join(base, "releases");
+    const currentSymlink = path.join(base, "current");
+    if (ownSection("static")) {
+      if (!isPlainObject(original.static) || !original.static.releaseRoot || !original.static.currentSymlink) {
+        reject("La entrada static existente está incompleta; complétala en la política");
+      }
+      keep("static");
+    } else {
+      const managedHere = original.static?.releaseRoot === releaseRoot && managed.has("static.releaseRoot");
+      for (const directory of [base, releaseRoot]) {
+        let stat;
+        try { stat = fs.lstatSync(directory); } catch (error) { if (error.code !== "ENOENT") throw error; }
+        if (!stat) continue;
+        if (!managedHere) reject(`${base} ya existe y JuanOS no lo gestiona para esta aplicación`);
+        if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== rootUid || (stat.mode & 0o022)) {
+          reject(`${directory} debe ser un directorio de root no modificable por otros`);
+        }
+      }
+      for (const [name, app] of others) {
+        for (const other of [app.static?.releaseRoot, app.static?.currentSymlink, app.nginx?.root]) {
+          if (typeof other === "string" && other && pathsOverlap(base, other)) {
+            reject(`La carpeta de publicación se solapa con la de ${name}`);
+          }
+        }
+      }
+      assign("static.releaseRoot", releaseRoot);
+      assign("static.currentSymlink", currentSymlink);
+      createDirectories.push(base, releaseRoot);
+    }
+  }
+
+  // Nginx.
+  if (spec.nginx !== null && spec.nginx !== undefined) {
+    onlyKeys(spec.nginx, ["kind", "webPort", "apiPort"], "nginx");
+    const kind = spec.nginx.kind;
+    if (!["static", "proxy"].includes(kind)) reject("Tipo de Nginx no válido");
+    if (kind === "proxy") {
+      if (spec.nginx.webPort === undefined) reject("Nginx proxy necesita el puerto web");
+      checkPort(spec.nginx.webPort, "webPort");
+      // apiPort is a proxy target (often another application's backend).
+      // Other apps' ports are fine (frontend -> backend); reserved ones are not.
+      if (spec.nginx.apiPort !== undefined) {
+        deploymentPort(spec.nginx.apiPort, "apiPort");
+        const reserved = reservedPorts(context.applications);
+        if (reserved.has(spec.nginx.apiPort)) reject(`El puerto ${spec.nginx.apiPort} está reservado por ${reserved.get(spec.nginx.apiPort)}`);
+      }
+    }
+    if (ownSection("nginx")) {
+      keep("nginx");
+    } else {
+      if (!SAFE_NAME.test(siteName)) reject("Sitio Nginx no válido");
+      for (const [name, app] of others) {
+        if (app.nginx?.siteName === siteName) reject(`El sitio Nginx ${siteName} ya pertenece a ${name}`);
+      }
+      const available = path.join(roots.nginxAvailableRoot, siteName);
+      let stat;
+      try { stat = fs.lstatSync(available); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (stat && (stat.isSymbolicLink() || !stat.isFile() ||
+          !fs.readFileSync(available, "utf8").split("\n").some((line) => line.trim() === UNIT_MARKER))) {
+        reject(`El sitio Nginx ${siteName} ya existe y no lo gestiona JuanOS`);
+      }
+      assign("nginx.siteName", siteName);
+      assign("nginx.kind", kind);
+      if (kind === "static") {
+        const root = entry.static?.currentSymlink;
+        if (!root || !SAFE_ABSOLUTE_PATH.test(root)) reject("Nginx estático necesita una publicación estática");
+        assign("nginx.root", root);
+        assign("nginx.webPort", undefined);
+        assign("nginx.apiPort", undefined);
+      } else {
+        assign("nginx.webPort", spec.nginx.webPort);
+        assign("nginx.apiPort", spec.nginx.apiPort);
+        assign("nginx.root", undefined);
+      }
+      if (original.nginx?.securityHeaders === undefined) assign("nginx.securityHeaders", true);
+      if (original.nginx?.accessLog === undefined) assign("nginx.accessLog", `/var/log/nginx/${siteName}.access.log`);
+      if (original.nginx?.errorLog === undefined) assign("nginx.errorLog", `/var/log/nginx/${siteName}.error.log`);
+    }
+  }
+
+  if (spec.docker !== null && spec.docker !== undefined) reject("La configuración Docker no corresponde a la estrategia");
+  if (spec.compose !== null && spec.compose !== undefined) reject("La configuración Compose no corresponde a la estrategia");
+
+  // systemd.
+  if ((spec.systemd !== null && spec.systemd !== undefined) !== (strategy === "systemd")) {
+    reject("La configuración systemd no corresponde a la estrategia");
+  }
+  let unit = null;
+  let envCopy = null;
+  if (spec.systemd) {
+    onlyKeys(spec.systemd, ["service", "generate"], "systemd");
+    const service = spec.systemd.service;
+    if (typeof service !== "string" || !SAFE_NAME.test(service)) reject("Servicio systemd no válido");
+    const ownService = ownSection("systemd");
+    if (ownService && original.systemd?.service !== service) {
+      reject(`La política ya declara el servicio ${original.systemd?.service} para esta aplicación`);
+    }
+    const generate = spec.systemd.generate;
+    if (generate !== null && generate !== undefined) {
+      onlyKeys(generate, ["start", "workingDirectory", "environmentFile"], "systemd.generate");
+      if (service !== `juanos-${slug}.service`) reject(`El servicio generado debe llamarse juanos-${slug}.service`);
+      if (ownService) reject("La aplicación ya tiene un servicio systemd propio; no se genera otro");
+      for (const [name, app] of others) {
+        if (app.systemd?.service === service) reject(`El servicio ${service} ya pertenece a ${name}`);
+      }
+      const relativeDirectory = generate.workingDirectory ?? ".";
+      const workingDirectory = relativeDirectory === "."
+        ? project
+        : projectRelativePath(project, relativeDirectory, "Directorio de trabajo", { mustExist: true, kind: "directory" });
+      if (!SAFE_ABSOLUTE_PATH.test(workingDirectory)) reject("Ruta no válida para la unidad systemd");
+      // The unit never reads a project file as root: the helper copies it to a root-owned file.
+      let environmentFile = null;
+      if (generate.environmentFile !== undefined) {
+        projectRelativePath(project, generate.environmentFile, "EnvironmentFile", { mustExist: true, kind: "file" });
+        environmentFile = path.join(roots.envRoot, `${slug}.env`);
+        if (!SAFE_ABSOLUTE_PATH.test(environmentFile)) reject("Ruta no válida para la unidad systemd");
+        envCopy = { relative: generate.environmentFile, destination: environmentFile };
+      }
+      const execStart = systemdExecStart(project, generate.start, context.executables);
+      const content = renderSystemdUnit({ slug, workingDirectory, environmentFile, execStart });
+      const unitPath = path.join(roots.systemdRoot, service);
+      let existing = null;
+      try {
+        const stat = fs.lstatSync(unitPath);
+        if (!stat.isFile() || stat.isSymbolicLink()) reject(`La unidad ${service} existe y no es un archivo regular`);
+        existing = fs.readFileSync(unitPath, "utf8");
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      if (existing !== null && !existing.split("\n").some((line) => line.trim() === UNIT_MARKER)) {
+        reject(`La unidad ${service} ya existe y no la gestiona JuanOS; no se sobrescribe`);
+      }
+      unit = { name: service, path: unitPath, content, exists: existing !== null, changed: existing !== content };
+      assign("systemd.service", service);
+      assign("systemd.workingDirectory", relativeDirectory);
+      assign("systemd.environmentFile", generate.environmentFile);
+    } else if (!ownService) {
+      assign("systemd.service", service);
+    }
+  }
+
+  // allowedActions: only ever added. An existing entry without the list is
+  // already unrestricted and stays that way.
+  const needed = [...BASE_ACTIONS, ...STRATEGY_ACTIONS[strategy]];
+  if (spec.static) needed.push(...STATIC_ACTIONS);
+  if (spec.nginx) needed.push(...NGINX_ACTIONS);
+  if (spec.ssl) needed.push(...SSL_ACTIONS);
+  if (original.databaseBackup) needed.push("database-backup");
+  if (Array.isArray(original.allowedActions)) {
+    entry.allowedActions = [...new Set([...original.allowedActions, ...needed])];
+  } else if (created) {
+    entry.allowedActions = [...new Set(needed)];
+  }
+
+  if (created) entry.juanosCreated = true;
+  if (managed.size) entry.juanosManaged = [...managed].sort();
+  else if (original.juanosManaged === undefined) delete entry.juanosManaged;
+  else entry.juanosManaged = [];
+  return { entry, createDirectories, unit, envCopy, preserved, unchanged: false };
+}
+
+// ---------------------------------------------------------------------------
+// authorize-deployment: side effects. deps are for tests only.
+// ---------------------------------------------------------------------------
+
+export async function authorizeDeployment(values, policy, deps = {}) {
+  const run = deps.run || command;
+  const roots = rootsFrom(deps.roots);
+  const fileOptions = { chown: deps.chown || fs.chownSync, rootUid: deps.rootUid ?? 0 };
+  const save = deps.writePolicy || writePolicy;
+  const output = deps.stdout || ((text) => process.stdout.write(text));
   const slug = values.application;
-  const projectPath = safeProjectDirectory(values["project-path"]);
+  if (!SAFE_SLUG.test(slug || "")) reject("Slug de aplicación no válido");
+  const spec = decodeDeploymentSpec(values.spec);
+  if (!isPlainObject(spec) || spec.slug !== slug) reject("La spec no corresponde a la aplicación indicada");
+  const existing = policy.applications[slug];
+  const context = {
+    ...roots, slug, projectPath: values["project-path"], applications: policy.applications, rootUid: fileOptions.rootUid
+  };
+
+  // 1. Validate the whole spec before running anything.
+  const placeholders = Object.fromEntries([...SIMPLE_EXECUTABLES].map((name) => [name, `/usr/bin/${name}`]));
+  const first = buildDeploymentAuthorization(existing, spec, { ...context, executables: placeholders });
+  if (first.unchanged) {
+    const result = { application: slug, allowedActions: existing.allowedActions ?? null, created: [], unit: null, unchanged: true };
+    output(`${JSON.stringify(result)}\n`);
+    return result;
+  }
+  const project = fs.realpathSync(spec.projectPath);
+
+  // 2. Resolve a simple start executable (node, python3, ...) to an absolute path.
+  const executables = {};
+  const executable = spec.systemd?.generate?.start?.[0];
+  if (SIMPLE_EXECUTABLES.has(executable)) {
+    let result;
+    try { result = await run("/usr/bin/env", ["which", executable], { capture: true }); } catch { reject(`No se encuentra ${executable} en el servidor`); }
+    const resolved = result.stdout.trim().split("\n")[0];
+    if (path.isAbsolute(resolved)) executables[executable] = fs.realpathSync(resolved);
+  }
+
+  const build = buildDeploymentAuthorization(existing, spec, { ...context, executables });
+
+  if (spec.systemd && !build.unit) {
+    let loaded;
+    try {
+      loaded = await run("systemctl", ["show", "--property=LoadState", "--value", spec.systemd.service], { capture: true });
+    } catch { reject("No se pudo consultar el servicio systemd"); }
+    if (loaded.stdout.trim() !== "loaded") reject("El servicio systemd no existe o no está cargado");
+  }
+
+  const created = [];
+  if (!existing) created.push("policy-entry");
+  for (const directory of build.createDirectories) {
+    if (ensureRootDirectory(directory, 0o755, fileOptions)) created.push(directory);
+  }
+  if (build.envCopy) {
+    copyProjectEnvFile(project, build.envCopy.relative, build.envCopy.destination, {
+      ...fileOptions, ownerUid: deps.ownerUid ?? webterminalUid()
+    });
+  }
+  if (build.unit) {
+    if (build.unit.changed) {
+      writeRootFile(build.unit.path, build.unit.content, 0o644, fileOptions);
+      if (!build.unit.exists) created.push(build.unit.path);
+    }
+    await run("systemctl", ["daemon-reload"]);
+    await run("systemctl", ["enable", build.unit.name]);
+  }
+
+  policy.applications[slug] = build.entry;
+  save(policy);
+  const result = {
+    application: slug,
+    allowedActions: build.entry.allowedActions ?? null,
+    created,
+    unit: build.unit?.name ?? null
+  };
+  output(`${JSON.stringify(result)}\n`);
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// authorize-observability: only adds missing log/status sections. deps are for tests.
+// ---------------------------------------------------------------------------
+
+export async function authorizeObservability(values, policy, deps = {}) {
+  const run = deps.run || command;
+  const save = deps.writePolicy || writePolicy;
+  const output = deps.stdout || ((text) => process.stdout.write(text));
+  const slug = values.application;
+  if (!SAFE_SLUG.test(slug || "")) reject("Slug de aplicación no válido");
+  const existing = policy.applications[slug];
+  if (slug === "juanos" || existing?.isJuanOS) reject("La entrada de JuanOS no se modifica desde aquí");
+  if (existing !== undefined && !isPlainObject(existing)) reject("Entrada de política existente no válida");
+  const projectPath = deploymentProjectDirectory(values["project-path"], deps.projectsRoot || PROJECTS_ROOT);
   const strategy = values.strategy;
   const allowedActions = OBSERVABILITY_ACTIONS[strategy];
-  if (!allowedActions) fail("Estrategia de observabilidad no soportada");
+  if (!allowedActions) reject("Estrategia de observabilidad no soportada");
+  if (existing && !sameDirectory(existing.projectPath, projectPath)) {
+    reject("La política ya declara otra carpeta de proyecto para esta aplicación");
+  }
+  for (const [name, app] of otherEntries(policy.applications, slug)) {
+    if (!existing && sameDirectory(app.projectPath, projectPath)) {
+      reject(`La carpeta del proyecto ya pertenece a la aplicación ${name}`);
+    }
+  }
 
-  const existing = policy.applications[slug];
-  const application = {
-    ...(existing || {}),
-    projectPath
-  };
+  const application = existing ? structuredClone(existing) : { projectPath };
 
   if (strategy === "systemd") {
     const service = values.service;
-    if (!service || !SAFE_NAME.test(service)) fail("Servicio systemd no válido");
-    const loaded = await command(
-      "systemctl",
-      ["show", "--property=LoadState", "--value", service],
-      { capture: true }
-    );
-    if (loaded.stdout.trim() !== "loaded") fail("El servicio systemd no existe o no está cargado");
-    application.systemd = { service };
+    if (!service || !SAFE_NAME.test(service)) reject("Servicio systemd no válido");
+    if (existing?.systemd !== undefined) {
+      if (existing.systemd?.service !== service) reject("La política ya declara otro servicio systemd para esta aplicación");
+    } else {
+      let loaded;
+      try {
+        loaded = await run("systemctl", ["show", "--property=LoadState", "--value", service], { capture: true });
+      } catch { reject("No se pudo consultar el servicio systemd"); }
+      if (loaded.stdout.trim() !== "loaded") reject("El servicio systemd no existe o no está cargado");
+      // Added for logs/status only: it never enables restarts.
+      application.systemd = { service, observabilityOnly: true };
+    }
   } else {
     const composeFile = values["compose-file"] || "compose.yml";
-    safeRelativeFile(projectPath, composeFile, "Compose file");
-    const services = safeNameList(values["compose-services"], "Servicios Compose");
-    application.compose = {
-      file: composeFile,
-      services,
-      service: services[0]
-    };
+    projectRelativePath(projectPath, composeFile, "Compose file", { mustExist: true, kind: "file" });
+    const services = String(values["compose-services"] || "").split(",").filter(Boolean);
+    if (!services.length || services.length > 100 || services.some((item) => !SAFE_NAME.test(item))) {
+      reject("Servicios Compose contiene valores no válidos");
+    }
+    const unique = [...new Set(services)];
+    if (existing?.compose !== undefined) {
+      if ((existing.compose?.file || "compose.yml") !== composeFile) reject("La política ya declara otro archivo Compose para esta aplicación");
+      if (!Array.isArray(existing.compose?.services)) application.compose = { ...existing.compose, services: unique };
+    } else {
+      // Added for logs/status only: pull/build/up/restart stay refused.
+      application.compose = { file: composeFile, services: unique, service: unique[0], observabilityOnly: true };
+    }
   }
 
   if (Array.isArray(existing?.allowedActions)) {
@@ -630,8 +1529,10 @@ async function authorizeObservability(values, policy) {
   }
   application.observabilityManaged = true;
   policy.applications[slug] = application;
-  writePolicy(policy);
-  process.stdout.write(`${JSON.stringify({ application: slug, strategy, allowedActions })}\n`);
+  save(policy);
+  const result = { application: slug, strategy, allowedActions };
+  output(`${JSON.stringify(result)}\n`);
+  return result;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -639,13 +1540,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (process.getuid?.() !== 0) fail("El helper privilegiado debe ejecutarse como root");
   if (!SAFE_SLUG.test(values.application || "")) fail("Slug de aplicación no válido");
   const policy = readPolicy();
+  const failWith = (error) => fail(error.message, error.helperExitCode ?? 1);
   if (action === "authorize-observability") {
-    authorizeObservability(values, policy).catch((error) => fail(error.message, 1));
+    authorizeObservability(values, policy).catch(failWith);
+  } else if (action === "authorize-deployment") {
+    authorizeDeployment(values, policy).catch(failWith);
   } else {
     const application = policy.applications[values.application];
     if (!application) fail("Aplicación no autorizada por la política");
 
-    runAction(action, values, application).catch((error) => fail(error.message, 1));
+    runAction(action, values, application).catch(failWith);
   }
 
 }

@@ -34,7 +34,34 @@ export const strategyConfigSchema = z.object({
   ecosystemFile: relativeConfigPath().optional(),
   processName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.@-]*$/).max(200).optional(),
   serviceName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.@-]*$/).max(200).optional(),
-  nginx: z.object({ enabled: z.boolean().default(false) }).strict().optional(),
+  containerPort: z.number().int().min(1).max(65535).optional(),
+  composeServices: z.array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/).max(200)).max(50).optional(),
+  systemdUnit: z.object({
+    generate: z.boolean().default(false),
+    // A start line without a shell: tokens separated by spaces. The root helper
+    // re-validates every token and resolves the executable itself.
+    start: z.string().max(500).regex(
+      /^[A-Za-z0-9_./:=,@+%\- ]*$/,
+      "La línea de arranque contiene caracteres no permitidos"
+    ).optional(),
+    environmentFile: relativeConfigPath().optional()
+  }).strict().refine(
+    (value) => !value.generate || startTokens(value.start).length > 0,
+    "Indica la línea de arranque del servicio"
+  ).refine(
+    (value) => startTokens(value.start).length <= 40,
+    "La línea de arranque admite como máximo 40 partes"
+  ).optional(),
+  nginx: z.object({
+    enabled: z.boolean().default(false),
+    kind: z.enum(["static", "proxy"]).optional(),
+    domain: hostnameSchema().optional(),
+    webPort: z.number().int().min(1024).max(65535).optional(),
+    apiPort: z.number().int().min(1024).max(65535).optional()
+  }).strict().refine(
+    (value) => !(value.kind === "static" && value.apiPort !== undefined),
+    "El puerto API solo se usa cuando Nginx publica una app con puerto"
+  ).optional(),
   ssl: z.object({
     activate: z.boolean().default(false),
     domain: hostnameSchema().optional(),
@@ -110,6 +137,10 @@ function relativeConfigPath() {
       !value.split("/").includes("..") && ![...value].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127),
     "Ruta de configuración no válida"
   );
+}
+
+function startTokens(value) {
+  return String(value || "").trim().split(/\s+/).filter(Boolean);
 }
 
 function hostnameSchema() {

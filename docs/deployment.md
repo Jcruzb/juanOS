@@ -17,7 +17,9 @@
 4. Si hace falta, ejecuta `sudo scripts/install-docker.sh`.
 5. Edita `/etc/juanos/compose.env` y `/etc/juanos/worker.env`.
 6. Edita `/etc/juanos/host-policy.json`; elimina el ejemplo y declara JuanOS. Las aplicaciones
-   importadas pueden autorizar su observabilidad limitada desde la pestaña **Logs**.
+   importadas pueden autorizar su observabilidad limitada desde la pestaña **Logs**. Las
+   aplicaciones nuevas no necesitan entrada manual: el plan de despliegue las registra con el paso
+   «Autorizar la aplicación en el servidor» (ver [alta automática](./alta-automatica.md)).
 7. Configura recovery y self-update en `/etc/juanos`.
 8. Valida `sudo visudo -cf /etc/sudoers.d/juanos-host-helper`.
 9. Ejecuta las migraciones.

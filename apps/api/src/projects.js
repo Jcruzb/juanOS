@@ -3,6 +3,7 @@ import { assertProjectPath } from "./security.js";
 import { writeAudit } from "./audit.js";
 import { requireCsrf } from "./auth.js";
 import { runGit } from "./git.js";
+import { deploymentAuthorizationView, generatedServiceName } from "./deployment-authorization.js";
 import { z } from "zod";
 
 const selectProject = `SELECT p.id, p.name, p.slug, p.local_path AS "localPath",
@@ -28,7 +29,10 @@ const selectProject = `SELECT p.id, p.name, p.slug, p.local_path AS "localPath",
   c.auto_renew_configured AS "sslAutoRenewConfigured",
   (SELECT d.status FROM deployments d WHERE d.project_id = p.id
    ORDER BY d.started_at DESC LIMIT 1) AS "lastDeploymentStatus",
-  (SELECT count(*)::int FROM alerts a WHERE a.application_id = p.id AND a.status = 'open') AS "openAlerts"
+  (SELECT count(*)::int FROM alerts a WHERE a.application_id = p.id AND a.status = 'open') AS "openAlerts",
+  ad.hostname AS "primaryDomain",
+  hda.status AS "deploymentAuthorizationStatus", hda.spec_hash AS "deploymentAuthorizationSpecHash",
+  hda.authorized_at AS "deploymentAuthorizationAuthorizedAt", hda.error AS "deploymentAuthorizationError"
   FROM projects p
   LEFT JOIN deployment_strategies ds ON ds.application_id = p.id
   LEFT JOIN repositories r ON r.application_id = p.id
@@ -41,9 +45,32 @@ const selectProject = `SELECT p.id, p.name, p.slug, p.local_path AS "localPath",
   LEFT JOIN LATERAL (
     SELECT hostname FROM application_domains WHERE application_id = p.id
     ORDER BY is_primary DESC, created_at LIMIT 1
-  ) ad ON true`;
+  ) ad ON true
+  LEFT JOIN host_deployment_authorizations hda ON hda.application_id = p.id`;
 
-async function enrichProject(project) {
+// Moves the joined authorization columns into
+// deploymentAuthorization: { status, specHash, authorizedAt, error, current }.
+// `current` compares with the spec the next plan would build, which uses the
+// primary application domain (not the certificate fallback shown as `domain`).
+export function withDeploymentAuthorization(row) {
+  const {
+    primaryDomain, deploymentAuthorizationStatus, deploymentAuthorizationSpecHash,
+    deploymentAuthorizationAuthorizedAt, deploymentAuthorizationError, ...project
+  } = row;
+  const stored = deploymentAuthorizationStatus ? {
+    status: deploymentAuthorizationStatus,
+    specHash: deploymentAuthorizationSpecHash,
+    authorizedAt: deploymentAuthorizationAuthorizedAt,
+    error: deploymentAuthorizationError
+  } : null;
+  return {
+    ...project,
+    deploymentAuthorization: deploymentAuthorizationView({ ...project, domain: primaryDomain ?? null }, stored)
+  };
+}
+
+async function enrichProject(row) {
+  const project = withDeploymentAuthorization(row);
   try {
     const [status, branch, commit, fullCommit, pending] = await Promise.all([
       runGit(project.localPath, ["status", "--porcelain=v1"]),
@@ -214,6 +241,11 @@ export async function updateProjectConfiguration(db, applicationId, payload, req
     const previousOperational = Object.fromEntries(strategyConfigurationKeys
       .filter((key) => Object.hasOwn(oldConfig, key)).map((key) => [key, oldConfig[key]]));
     const operational = strategyConfigSchema.parse(input.strategyConfig ?? previousOperational);
+    if (values.strategy === "systemd" && operational.systemdUnit?.generate === true) {
+      // A unit created by JuanOS is always juanos-<slug>.service.
+      values.serviceName = generatedServiceName(current.slug);
+      operational.serviceName = values.serviceName;
+    }
     if (values.strategy === "systemd" && operational.serviceName && operational.serviceName !== values.serviceName) {
       throw configurationError("El servicio de la estrategia debe coincidir con el servicio seleccionado", "SERVICE_NAME_MISMATCH", 400);
     }
@@ -417,9 +449,12 @@ export function createProjectsRouter({ express, db, config }) {
 
   router.post("/", requireCsrf, async (request, response, next) => {
     try {
-      const input = projectSchema.parse(request.body);
-      const localPath = assertProjectPath(config.PROJECTS_ROOT, input.localPath);
-      const strategy = strategyForInput(input);
+      const parsed = projectSchema.parse(request.body);
+      const localPath = assertProjectPath(config.PROJECTS_ROOT, parsed.localPath);
+      const strategy = strategyForInput(parsed);
+      // When JuanOS creates the systemd unit its name is fixed by the slug.
+      const generatedUnit = strategy === "systemd" && parsed.strategyConfig?.systemdUnit?.generate === true;
+      const input = generatedUnit ? { ...parsed, serviceName: generatedServiceName(parsed.slug) } : parsed;
       const applicationId = await db.transaction(async (transaction) => {
         const result = await transaction.query(
           `INSERT INTO projects
@@ -444,7 +479,9 @@ export function createProjectsRouter({ express, db, config }) {
         await transaction.query(
           `INSERT INTO deployment_strategies (application_id, strategy, config)
            VALUES ($1,$2,$3::jsonb)`,
-          [id, strategy, JSON.stringify({ serviceName: input.serviceName, ...(input.strategyConfig || {}) })]
+          [id, strategy, JSON.stringify(generatedUnit
+            ? { ...input.strategyConfig, serviceName: input.serviceName }
+            : { serviceName: input.serviceName, ...(input.strategyConfig || {}) })]
         );
         await transaction.query(
           `INSERT INTO host_observability_authorizations (application_id, status)

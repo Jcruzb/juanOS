@@ -20,6 +20,8 @@ La plataforma incluye:
 - Alertas, SSL, recovery cifrado age+rclone y recovery externo por SSH.
 - PostgreSQL, contenedores, Nginx HTTPS y scripts de preparación de Ubuntu.
 - Reconexión de la misma PTY durante cortes breves y resumen Git real en el dashboard.
+- Alta automática de aplicaciones nuevas desde el plan de despliegue, sin consola
+  (ver [alta automática](docs/alta-automatica.md)).
 
 Antes de considerarlo listo para Internet se debe validar en una VPS de staging: permisos Unix,
 política root-owned, systemd, Docker, Nginx, Certbot, age/rclone y self-update. La aplicación no

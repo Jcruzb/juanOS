@@ -649,3 +649,46 @@ input:focus {
 .plan-version code { font-size:11px;white-space:normal; }
 .plan-version p { margin:12px 0 0; }
 @media (max-width:600px) { .plan-version dl > div { grid-template-columns:1fr;gap:4px; } }
+
+/* Publicación y servicio en Configuración */
+.configuration-section { grid-column:1 / -1;border-top:1px solid #222a36;padding-top:16px;margin-top:4px; }
+.configuration-section h4 { margin:0 0 4px;color:var(--jc-ivory);font:600 13px "Geist",-apple-system,BlinkMacSystemFont,sans-serif; }
+.configuration-section p { margin:0;color:#8c97a6;font-size:12px;line-height:1.55; }
+.configuration-fields .configuration-toggle { grid-column:1 / -1;display:flex;align-items:flex-start;gap:12px;min-height:44px;padding:12px;border:1px solid #232b36;border-radius:10px;background:#0c1016;cursor:pointer; }
+.configuration-fields .configuration-toggle input { flex:0 0 auto;width:20px;height:20px;margin:1px 0 0;padding:0;accent-color:var(--jc-copper); }
+.configuration-toggle > span { display:grid;gap:3px;min-width:0; }
+.configuration-toggle strong { color:#d6dce3;font-size:13px;font-weight:600; }
+.configuration-fields .configuration-wide { grid-column:1 / -1; }
+.configuration-fields .configuration-mono { font:500 12px "JetBrains Mono",ui-monospace,monospace; }
+.configuration-fields input:not([type="checkbox"]),.configuration-fields select { min-height:44px; }
+.configuration-fields input[aria-invalid="true"] { border-color:#E0646C;box-shadow:0 0 0 3px #E0646C1F; }
+.field-error { color:#F08B91;font-size:12px;font-weight:500;line-height:1.45; }
+p.field-error { margin:0 0 12px; }
+
+/* Paso del plan: autorizar en el servidor */
+.plan-review li.plan-step-authorize { align-items:start;border-color:#B68C5A55;background:#B68C5A0A; }
+.plan-authorization { display:grid;gap:10px;margin-top:8px; }
+.plan-authorization > p { display:flex;align-items:flex-start;gap:7px;margin:0;color:var(--jc-champagne);font-size:12px;line-height:1.5; }
+.plan-authorization > p svg { flex:0 0 auto;margin-top:2px; }
+.plan-authorization dl { display:grid;gap:0;margin:0;border:1px solid #282f39;border-radius:8px;background:#0A0E13;overflow:hidden; }
+.plan-authorization dl > div { display:grid;grid-template-columns:minmax(120px,1fr) minmax(0,2.5fr);gap:10px;padding:9px 11px;border-bottom:1px solid #1d232c; }
+.plan-authorization dl > div:last-child { border-bottom:0; }
+.plan-authorization dt { color:#8c97a6;font-size:11px; }
+.plan-authorization dd { margin:0;display:grid;gap:3px;color:#d6dce3;font-size:12px;overflow-wrap:anywhere;min-width:0; }
+.plan-authorization dd small { color:#8c97a6;font:400 11px/1.45 "Inter",sans-serif; }
+@media (max-width:600px) { .plan-authorization dl > div { grid-template-columns:1fr;gap:3px; } }
+
+/* Estado de autorización en la ficha */
+.detail-summary > .authorization-status { grid-column:1 / -1; }
+.authorization-status h3 { margin-bottom:10px; }
+.authorization-status p { margin:0;color:#9da6b1;font-size:12px;line-height:1.55; }
+.authorization-status .authorization-title { display:flex;align-items:center;gap:8px;margin-bottom:4px;font-size:14px; }
+.authorization-status .authorization-title strong { color:var(--jc-ivory);font-weight:600; }
+.authorization-status.ok .authorization-title svg { color:#8FC9AE; }
+.authorization-status.pending .authorization-title svg { color:var(--jc-copper-bright); }
+.authorization-status.error { border-color:#E0646C55; }
+.authorization-status.error .authorization-title svg,.authorization-status.error .authorization-title strong { color:#F08B91; }
+.authorization-status .authorization-hint { margin-top:6px;color:var(--jc-champagne); }
+@media (max-width:700px) { .detail-summary > .authorization-status { grid-column:auto; } }
+.configuration-form .primary-button { min-height:44px; }
+.configuration-fields input.configuration-readonly { color:var(--jc-champagne);background:#B68C5A0D;border-style:dashed;cursor:default; }

@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
+import { assertDeploymentAuthorizable, deploymentAuthorizationCurrent, deploymentAuthorizationIncomplete, deploymentAuthorizationSpec, effectiveDomain, effectiveServiceName } from "./deployment-authorization.js";
 
 export const DEPLOYMENT_PLAN_VERSION = 2;
 export const PLAN_ACTIONS = new Set([
   "recovery_snapshot",
   "recovery_verify",
+  "host_authorize",
   "preflight_system",
   "port_check",
   "git_clone",
@@ -127,6 +129,18 @@ export function buildDeploymentPlan(application, operation) {
     ));
   }
   if (isUpdateLike) {
+    const cloneStep = () => step("git-clone", "Clonar repositorio", "git_clone", {
+      repositoryUrl: application.repositoryUrl,
+      branch: application.defaultBranch,
+      targetCommit: application.targetCommit
+    });
+    // The root helper only acts on applications declared in the host policy,
+    // and the policy requires an existing project directory. A new
+    // application is therefore cloned first, then authorized, then checked.
+    // JuanOS keeps its original order and never authorizes itself.
+    const cloneFirst = application.repositoryExists === false && !application.isJuanOS;
+    if (cloneFirst) steps.push(cloneStep());
+    if (!application.isJuanOS) appendAuthorizationStep(steps, warnings, application);
     steps.push(step("preflight", "Comprobar herramientas y configuración", "preflight_system", {
       strategy: application.strategy,
       applicationType: application.applicationType
@@ -141,11 +155,7 @@ export function buildDeploymentPlan(application, operation) {
       }));
     }
     if (application.repositoryExists === false) {
-      steps.push(step("git-clone", "Clonar repositorio", "git_clone", {
-        repositoryUrl: application.repositoryUrl,
-        branch: application.defaultBranch,
-        targetCommit: application.targetCommit
-      }));
+      if (!cloneFirst) steps.push(cloneStep());
     } else {
       steps.push(step("git-status", "Comprobar cambios locales", "git_status"));
       steps.push(step("git-fetch", "Actualizar referencias remotas", "git_fetch", { branch: application.defaultBranch, targetCommit: application.targetCommit }));
@@ -179,6 +189,25 @@ export function buildDeploymentPlan(application, operation) {
   return finalizePlan(application, operation, steps, warnings);
 }
 
+function appendAuthorizationStep(steps, warnings, application) {
+  const authorization = deploymentAuthorizationSpec(application);
+  if (!authorization) return;
+  if (deploymentAuthorizationCurrent(application.deploymentAuthorization, authorization.hash)) return;
+  assertDeploymentAuthorizable(application);
+  if (deploymentAuthorizationIncomplete(authorization.spec)) {
+    // Only reachable for an existing application (a new one gets a 409).
+    warnings.push({
+      code: "HOST_AUTHORIZATION_SKIPPED",
+      message: "Falta el servicio systemd; el servidor seguirá usando su política actual sin autorizar cambios."
+    });
+    return;
+  }
+  steps.push(step("host-authorize", "Autorizar la aplicación en el servidor", "host_authorize", {
+    spec: authorization.spec,
+    specHash: authorization.hash
+  }, true));
+}
+
 function finalizePlan(application, operation, steps, warnings) {
   const plan = {
     version: DEPLOYMENT_PLAN_VERSION,
@@ -206,7 +235,7 @@ function appendStrategySteps(steps, application, operation) {
   const strategy = application.strategy;
   const applicationType = application.applicationType;
   if (operation === "restart") {
-    appendRestartStep(steps, strategy, config);
+    appendRestartStep(steps, strategy, config, application);
     return;
   }
 
@@ -294,7 +323,7 @@ function appendStrategySteps(steps, application, operation) {
     }));
   } else if (strategy === "systemd") {
     steps.push(step("systemd-restart", "Reiniciar unidad systemd", "systemd_restart", {
-      serviceName: config.serviceName || application.serviceName
+      serviceName: effectiveServiceName(application)
     }, true));
   }
 
@@ -308,14 +337,16 @@ function appendPublicationSteps(steps, application) {
     steps.push(step("nginx-reload", "Validar y recargar Nginx", "nginx_validate_reload", {}, true));
   }
   if (config.ssl?.activate) {
+    // nginx.domain || ssl.domain || application.domain (unchanged unless nginx.domain is set).
+    const domain = effectiveDomain(application);
     steps.push(step("dns-validate", "Validar DNS contra la IP de la VPS", "dns_validate", {
-      domain: config.ssl.domain || application.domain
+      domain
     }));
     steps.push(step("http-port", "Comprobar que el puerto 80 está escuchando", "http_port_validate", {
       port: 80
     }, true));
     steps.push(step("certbot-issue", "Activar certificado SSL", "certbot_issue", {
-      domain: config.ssl.domain || application.domain,
+      domain,
       includeWww: Boolean(config.ssl.includeWww)
     }, true));
   }
@@ -335,7 +366,7 @@ function appendNodeBuildSteps(steps, prefix, workingDirectory, packageManager = 
   }
 }
 
-function appendRestartStep(steps, strategy, config) {
+function appendRestartStep(steps, strategy, config, application) {
   if (strategy === "pm2") {
     steps.push(step("pm2-reload", "Reiniciar proceso PM2 con entorno actualizado", "pm2_reload", {
       ecosystemFile: config.ecosystemFile || "ecosystem.config.cjs",
@@ -343,7 +374,8 @@ function appendRestartStep(steps, strategy, config) {
     }));
   } else if (strategy === "systemd") {
     steps.push(step("systemd-restart", "Reiniciar unidad systemd", "systemd_restart", {
-      serviceName: config.serviceName
+      // Unchanged for configured units; a generated unit is always juanos-<slug>.service.
+      serviceName: application.strategyConfig?.systemdUnit?.generate ? effectiveServiceName(application) : config.serviceName
     }, true));
   } else if (strategy === "docker_compose") {
     steps.push(step("compose-restart", "Reiniciar servicios Docker Compose", "docker_compose_restart", {
@@ -407,6 +439,15 @@ export function assertSafeDeploymentPlan(plan) {
   const migration = plan.steps.findIndex((item) => item.action === "django_migrate");
   if (migration >= 0 && !plan.steps.slice(0, migration).some((item) => item.action === "database_backup" && ["pg_dump_local", "docker_exec_pg_dump", "custom_script"].includes(item.input.strategy))) {
     throw Object.assign(new Error("La migración requiere un backup previo verificable"), { code: "DATABASE_BACKUP_REQUIRED" });
+  }
+  for (const item of plan.steps.filter((current) => current.action === "host_authorize")) {
+    const spec = item.input?.spec;
+    if (plan.isJuanOS || !spec || typeof spec !== "object" || spec.slug !== plan.applicationSlug ||
+        !/^[a-f0-9]{64}$/.test(item.input.specHash || "") || deploymentPlanHash(spec) !== item.input.specHash) {
+      throw Object.assign(new Error("La autorización del servidor no coincide con la aplicación revisada"), {
+        code: "UNSAFE_PLAN_INPUT"
+      });
+    }
   }
   if (plan.isJuanOS && ["deploy", "update", "repair"].includes(plan.operation)) {
     if (plan.steps[0].action !== "recovery_snapshot" || !plan.steps.some((item) => item.action === "self_update")) {

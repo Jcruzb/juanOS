@@ -9,6 +9,7 @@ import { redactSecrets } from "./security.js";
 import { validatePrivilegedHelper } from "./deploy-script.js";
 import { runHostAction } from "./host-operations.js";
 import { parseCertbotDryRun } from "./certificates.js";
+import { deploymentAuthorizationHash, encodeAuthorizationSpec } from "./deployment-authorization.js";
 
 const MAX_STREAM_BYTES = 1_000_000;
 const MAX_SUMMARY_BYTES = 20_000;
@@ -122,7 +123,7 @@ async function executeCommand(executable, args, options, publish) {
     child.on("error", reject);
     child.on("close", (exitCode) => {
       if (exitCode === 0) resolve({ exitCode, stdout, stderr });
-      else reject(Object.assign(new Error(`${executable} terminó con código ${exitCode}`), { exitCode }));
+      else reject(Object.assign(new Error(`${executable} terminó con código ${exitCode}`), { exitCode, stderr }));
     });
   });
 }
@@ -134,7 +135,10 @@ export async function executePlanStep({ db, config, deployment, step, publish })
     "health_check", "certbot_dry_run", "recovery_snapshot", "dns_validate",
     "http_port_validate", "recovery_verify"
   ]);
-  if (!readOnlyActions.has(step.action)) {
+  // host_authorize marks modifications only once the helper succeeded: a
+  // rejected authorization leaves the policy untouched, so a deployment of an
+  // existing repository that fails there ends as 'failed', not 'partial'.
+  if (!readOnlyActions.has(step.action) && step.action !== "host_authorize") {
     await db.query("UPDATE deployments SET modifications_started = true WHERE id = $1", [deployment.id]);
   }
   const run = (executable, args, options = {}) => executeCommand(
@@ -143,6 +147,10 @@ export async function executePlanStep({ db, config, deployment, step, publish })
     { cwd: options.cwd || cwd, ...options },
     publish
   );
+  if (step.action === "host_authorize") {
+    await authorizeDeployment({ db, config, deployment, step, run, publish });
+    return;
+  }
   if (step.action === "preflight_system") {
     await runHostAction({
       config,
@@ -597,6 +605,79 @@ export async function executePlanStep({ db, config, deployment, step, publish })
     return;
   }
   throw Object.assign(new Error(`Acción no implementada: ${step.action}`), { code: "ACTION_NOT_IMPLEMENTED" });
+}
+
+const MAX_AUTHORIZATION_SPEC_CHARS = 16_000;
+
+async function authorizeDeployment({ db, config, deployment, step, run, publish }) {
+  const spec = step.input?.spec;
+  const specHash = step.input?.specHash;
+  if (!spec || typeof spec !== "object" || !/^[a-f0-9]{64}$/.test(specHash || "") ||
+      deploymentAuthorizationHash(spec) !== specHash) {
+    throw Object.assign(new Error("La autorización del servidor no coincide con el plan revisado. Genera otro plan."), {
+      code: "STALE_DEPLOYMENT_PLAN"
+    });
+  }
+  if (spec.slug !== deployment.slug || spec.projectPath !== deployment.localPath) {
+    throw Object.assign(new Error("La autorización del servidor pertenece a otra aplicación o carpeta."), {
+      code: "STALE_DEPLOYMENT_PLAN"
+    });
+  }
+  const encoded = encodeAuthorizationSpec(spec);
+  if (encoded.length > MAX_AUTHORIZATION_SPEC_CHARS) {
+    throw Object.assign(new Error("La autorización del servidor es demasiado grande."), { code: "INVALID_HOST_PARAMETER" });
+  }
+  let result;
+  try {
+    result = await runHostAction({
+      config,
+      deployment,
+      action: "authorize-deployment",
+      parameters: { "project-path": spec.projectPath, spec: encoded },
+      run
+    });
+  } catch (error) {
+    // The helper explains rejections on stderr (fail(message)); surface that
+    // message instead of the generic exit code. A previously authorized row
+    // keeps its spec, hash and status (the policy still holds that grant);
+    // only the error of this attempt is recorded. Otherwise the row is failed.
+    const helperMessage = String(error.stderr || "").trim().split("\n").map((line) => line.trim()).filter(Boolean).at(-1);
+    const message = redactSecrets(helperMessage || error.message).slice(0, 1000);
+    await db.query(
+      `INSERT INTO host_deployment_authorizations
+        (application_id, spec, spec_hash, status, error, authorized_at, updated_at)
+       VALUES ($1,$2::jsonb,$3,'failed',$4,NULL,now())
+       ON CONFLICT (application_id) DO UPDATE SET
+        spec = CASE WHEN host_deployment_authorizations.status = 'authorized'
+          THEN host_deployment_authorizations.spec ELSE EXCLUDED.spec END,
+        spec_hash = CASE WHEN host_deployment_authorizations.status = 'authorized'
+          THEN host_deployment_authorizations.spec_hash ELSE EXCLUDED.spec_hash END,
+        error = EXCLUDED.error, updated_at = now()`,
+      [deployment.applicationId, JSON.stringify(spec), specHash, message]
+    );
+    if (helperMessage) error.message = message;
+    error.code = error.code || "HOST_AUTHORIZATION_FAILED";
+    throw error;
+  }
+  await db.query("UPDATE deployments SET modifications_started = true WHERE id = $1", [deployment.id]);
+  await db.query(
+    `INSERT INTO host_deployment_authorizations
+      (application_id, spec, spec_hash, status, error, authorized_at, updated_at)
+     VALUES ($1,$2::jsonb,$3,'authorized',NULL,now(),now())
+     ON CONFLICT (application_id) DO UPDATE SET spec = EXCLUDED.spec,
+      spec_hash = EXCLUDED.spec_hash, status = 'authorized', error = NULL,
+      authorized_at = now(), updated_at = now()`,
+    [deployment.applicationId, JSON.stringify(spec), specHash]
+  );
+  const summary = parseOptionalJsonLine(result?.stdout);
+  await publish(Array.isArray(summary?.allowedActions)
+    ? `Aplicación autorizada en el servidor (${summary.allowedActions.length} acciones permitidas).\n`
+    : "Aplicación autorizada en el servidor.\n");
+}
+
+function parseOptionalJsonLine(output) {
+  const line = String(output || "").split("\n").map((item) => item.trim()).filter(Boolean).at(-1);
+  try { return line ? JSON.parse(line) : null; } catch { return null; }
 }
 
 async function executeHealthCheck(input, publish) {
